@@ -825,3 +825,464 @@ def run_stacking_fixed():
 
 if __name__ == "__main__":
     run_stacking_fixed()
+
+#activte enhancer and primed enhancers.
+rm(list = ls())
+library(tidyverse)
+library(ChIPseeker)
+library(data.table)
+library(GenomicRanges)
+#1.activate enhancers
+hic_loops <- fread("HiC.bedpe")
+head(hic_loops)
+enhancer_bed <- fread("active_enhancers_unique-tumor.bed")
+colnames(enhancer_bed)
+names(enhancer_bed)[1] <- "seqnames"
+names(enhancer_bed) <- c("seqnames", "start", "end")
+promoter_bed <- fread("classic_human_gene_promoters_1kb_hg38.bed")[,1:3]
+names(promoter_bed) <- c("seqnames", "start", "end")
+
+extend_coords <- function(df) {
+  df[, `:=`(start = pmax(0, start - 3000),
+            end = end + 3000)]
+  return(df)
+  
+}
+enhancer_ext <- extend_coords(copy(enhancer_bed))
+promoter_ext <- extend_coords(copy(promoter_bed))
+
+enhancer_gr <- makeGRangesFromDataFrame(enhancer_ext)
+promoter_gr <- makeGRangesFromDataFrame(promoter_ext)
+
+find_ep_pairs <- function(hic_loops, enhancer_gr, promoter_gr, enhancer_bed, promoter_bed,
+                          max_dist = 1e6, anchor_offset = 3000) {
+  anchor1_gr <- makeGRangesFromDataFrame(hic_loops, seqnames.field = "V1", start.field = "V2", end.field = "V3")
+  anchor2_gr <- makeGRangesFromDataFrame(hic_loops, seqnames.field = "V4", start.field = "V5", end.field = "V6")
+  
+  anchor1_center <- start(anchor1_gr) + (width(anchor1_gr) / 2)
+  anchor2_center <- start(anchor2_gr) + (width(anchor2_gr) / 2)
+
+  enhancer_center <- enhancer_bed[, (start + end) / 2]
+  promoter_center <- promoter_bed[, (start + end) / 2]
+  
+  ## ----------------------------
+  hits1 <- findOverlaps(anchor1_gr, enhancer_gr)
+  hits2 <- findOverlaps(anchor2_gr, promoter_gr)
+  idx1 <- data.table(loop = queryHits(hits1), enhancer_idx = subjectHits(hits1))
+  idx2 <- data.table(loop = queryHits(hits2), promoter_idx = subjectHits(hits2))
+  merge1 <- merge(idx1, idx2, by = "loop")
+  
+  merge1 <- merge1[
+    abs(anchor1_center[loop] - enhancer_center[enhancer_idx]) <= anchor_offset &
+      abs(anchor2_center[loop] - promoter_center[promoter_idx]) <= anchor_offset
+  ]
+  
+  pairs1 <- data.table(
+    enhancer_chr = enhancer_bed[merge1$enhancer_idx, seqnames],
+    enhancer_start = enhancer_bed[merge1$enhancer_idx, start],
+    enhancer_end = enhancer_bed[merge1$enhancer_idx, end],
+    promoter_chr = promoter_bed[merge1$promoter_idx, seqnames],
+    promoter_start = promoter_bed[merge1$promoter_idx, start],
+    promoter_end = promoter_bed[merge1$promoter_idx, end]
+  )
+  
+  ## ---------------------------
+  hits3 <- findOverlaps(anchor1_gr, promoter_gr)
+  hits4 <- findOverlaps(anchor2_gr, enhancer_gr)
+  idx3 <- data.table(loop = queryHits(hits3), promoter_idx = subjectHits(hits3))
+  idx4 <- data.table(loop = queryHits(hits4), enhancer_idx = subjectHits(hits4))
+  merge2 <- merge(idx3, idx4, by = "loop")
+  merge2 <- merge2[
+    abs(anchor1_center[loop] - promoter_center[promoter_idx]) <= anchor_offset &
+      abs(anchor2_center[loop] - enhancer_center[enhancer_idx]) <= anchor_offset
+  ]
+  pairs2 <- data.table(
+    enhancer_chr = enhancer_bed[merge2$enhancer_idx, seqnames],
+    enhancer_start = enhancer_bed[merge2$enhancer_idx, start],
+    enhancer_end = enhancer_bed[merge2$enhancer_idx, end],
+    promoter_chr = promoter_bed[merge2$promoter_idx, seqnames],
+    promoter_start = promoter_bed[merge2$promoter_idx, start],
+    promoter_end = promoter_bed[merge2$promoter_idx, end]
+  )
+
+  ## ----------------------------
+  all_pairs <- rbind(pairs1, pairs2, fill = TRUE)
+  all_pairs[, enhancer_center := (enhancer_start + enhancer_end) / 2]
+  all_pairs[, promoter_center := (promoter_start + promoter_end) / 2]
+  all_pairs[, distance := abs(enhancer_center - promoter_center)]
+  all_pairs <- all_pairs[distance <= max_dist]
+  return(all_pairs)
+}
+
+ep_pairs <- find_ep_pairs(hic_loops, enhancer_gr, promoter_gr, enhancer_bed, promoter_bed)
+message("✅ Found ", nrow(ep_pairs), " valid enhancer-promoter pairs")
+write.csv(ep_pairs, "activate_E-P_pairs.csv")
+
+head(ep_pairs[, .(enhancer_chr, enhancer_start, enhancer_end,
+                  promoter_chr, promoter_start, promoter_end,
+                  distance)])
+
+library(ChIPseeker)
+colnames(ep_pairs)
+promoters <- ep_pairs %>% dplyr::select(promoter_chr, 
+                                        promoter_start, 
+                                        promoter_end)
+library(GenomicRanges)
+promoters_gr <- makeGRangesFromDataFrame(promoters, 
+                                         keep.extra.columns = TRUE)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+peak_anno <- annotatePeak(
+  promoters_gr,
+  tssRegion = c(-2500, 2500), 
+  TxDb = txdb,
+  annoDb = "org.Hs.eg.db" 
+)
+peak_anno  
+anno_df <- as.data.frame(peak_anno)
+head(anno_df)
+promoter_genes <- unique(anno_df$SYMBOL)
+
+filtered_genes <- promoter_genes[!grepl("^LINC|^LOC|[-]", promoter_genes)]
+write.csv(filtered_genes, "E-P_activate_enhancers.csv")
+
+#2.primed enhancers
+hic_loops <- fread("HiC.bedpe") 
+head(hic_loops)
+enhancer_bed <- fread("primed_enhancers-tumor.bed")
+colnames(enhancer_bed)
+names(enhancer_bed)[1] <- "seqnames"
+names(enhancer_bed) <- c("seqnames", "start", "end")
+promoter_bed <- fread("classic_human_gene_promoters_1kb_hg38.bed")[,1:3]
+names(promoter_bed) <- c("seqnames", "start", "end")
+
+extend_coords <- function(df) {
+  df[, `:=`(start = pmax(0, start - 3000),
+            end = end + 3000)]
+  return(df)
+}
+enhancer_ext <- extend_coords(copy(enhancer_bed))
+promoter_ext <- extend_coords(copy(promoter_bed))
+
+enhancer_gr <- makeGRangesFromDataFrame(enhancer_ext)
+promoter_gr <- makeGRangesFromDataFrame(promoter_ext)
+
+find_ep_pairs <- function(hic_loops, enhancer_gr, promoter_gr, enhancer_bed, promoter_bed,
+                          max_dist = 1e6, anchor_offset = 3000) {
+  anchor1_gr <- makeGRangesFromDataFrame(hic_loops, seqnames.field = "V1", start.field = "V2", end.field = "V3")
+  anchor2_gr <- makeGRangesFromDataFrame(hic_loops, seqnames.field = "V4", start.field = "V5", end.field = "V6")
+  
+  anchor1_center <- start(anchor1_gr) + (width(anchor1_gr) / 2)
+  anchor2_center <- start(anchor2_gr) + (width(anchor2_gr) / 2)
+
+  enhancer_center <- enhancer_bed[, (start + end) / 2]
+  promoter_center <- promoter_bed[, (start + end) / 2]
+  ## ----------------------------
+  hits1 <- findOverlaps(anchor1_gr, enhancer_gr)
+  hits2 <- findOverlaps(anchor2_gr, promoter_gr)
+  idx1 <- data.table(loop = queryHits(hits1), enhancer_idx = subjectHits(hits1))
+  idx2 <- data.table(loop = queryHits(hits2), promoter_idx = subjectHits(hits2))
+  merge1 <- merge(idx1, idx2, by = "loop")
+
+  merge1 <- merge1[
+    abs(anchor1_center[loop] - enhancer_center[enhancer_idx]) <= anchor_offset &
+      abs(anchor2_center[loop] - promoter_center[promoter_idx]) <= anchor_offset
+  ]
+
+  pairs1 <- data.table(
+    enhancer_chr = enhancer_bed[merge1$enhancer_idx, seqnames],
+    enhancer_start = enhancer_bed[merge1$enhancer_idx, start],
+    enhancer_end = enhancer_bed[merge1$enhancer_idx, end],
+    promoter_chr = promoter_bed[merge1$promoter_idx, seqnames],
+    promoter_start = promoter_bed[merge1$promoter_idx, start],
+    promoter_end = promoter_bed[merge1$promoter_idx, end]
+  )
+  
+  ## ----------------------------
+  hits3 <- findOverlaps(anchor1_gr, promoter_gr)
+  hits4 <- findOverlaps(anchor2_gr, enhancer_gr)
+  idx3 <- data.table(loop = queryHits(hits3), promoter_idx = subjectHits(hits3))
+  idx4 <- data.table(loop = queryHits(hits4), enhancer_idx = subjectHits(hits4))
+  merge2 <- merge(idx3, idx4, by = "loop")
+  merge2 <- merge2[
+    abs(anchor1_center[loop] - promoter_center[promoter_idx]) <= anchor_offset &
+      abs(anchor2_center[loop] - enhancer_center[enhancer_idx]) <= anchor_offset
+  ]
+  pairs2 <- data.table(
+    enhancer_chr = enhancer_bed[merge2$enhancer_idx, seqnames],
+    enhancer_start = enhancer_bed[merge2$enhancer_idx, start],
+    enhancer_end = enhancer_bed[merge2$enhancer_idx, end],
+    promoter_chr = promoter_bed[merge2$promoter_idx, seqnames],
+    promoter_start = promoter_bed[merge2$promoter_idx, start],
+    promoter_end = promoter_bed[merge2$promoter_idx, end]
+    
+  )
+  ## ----------------------------
+  all_pairs <- rbind(pairs1, pairs2, fill = TRUE)
+  all_pairs[, enhancer_center := (enhancer_start + enhancer_end) / 2]
+  all_pairs[, promoter_center := (promoter_start + promoter_end) / 2]
+  all_pairs[, distance := abs(enhancer_center - promoter_center)]
+  all_pairs <- all_pairs[distance <= max_dist]
+  return(all_pairs)
+  
+}
+
+ep_pairs <- find_ep_pairs(hic_loops, enhancer_gr, promoter_gr, enhancer_bed, promoter_bed)
+message("✅ Found ", nrow(ep_pairs), " valid enhancer-promoter pairs")
+
+write.csv(ep_pairs, "primed_E-P_pairs.csv")
+
+head(ep_pairs[, .(enhancer_chr, enhancer_start, enhancer_end,
+                  promoter_chr, promoter_start, promoter_end,
+                  distance)])
+
+library(ChIPseeker)
+colnames(ep_pairs)
+promoters <- ep_pairs %>% dplyr::select(promoter_chr, 
+                                        promoter_start, 
+                                        promoter_end)
+library(GenomicRanges)
+
+promoters_gr <- makeGRangesFromDataFrame(promoters, 
+                                         keep.extra.columns = TRUE)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+txdb <- TxDb.Hsapiens.UCSC.hg38.knownGene
+peak_anno <- annotatePeak(
+  promoters_gr,
+  tssRegion = c(-2500, 2500),
+  TxDb = txdb,
+  annoDb = "org.Hs.eg.db" 
+)
+peak_anno 
+anno_df <- as.data.frame(peak_anno)
+head(anno_df)
+
+promoter_genes <- unique(anno_df$SYMBOL)
+
+filtered_genes <- promoter_genes[!grepl("^LINC|^LOC|[-]", promoter_genes)]
+
+write.csv(filtered_genes, "E-P_primed_enhancers.csv")
+
+# =====================================================================
+rm(list = ls())
+library(tidyverse)
+library(ggpubr) 
+
+# =====================================================================
+active_genes_df <- read.csv("E-P_activate_enhancers.csv")
+primed_genes_df <- read.csv("E-P_primed_enhancers.csv")
+active_genes <- as.character(active_genes_df$x)
+primed_genes <- as.character(primed_genes_df$x)
+
+active_specific <- setdiff(active_genes, primed_genes)
+primed_specific <- setdiff(primed_genes, active_genes)
+
+# =====================================================================
+# =====================================================================
+plot_optimized_violin <- function(plot_data, title_text, y_label, output_pdf) {
+
+  plot_data$Enhancer_State <- factor(plot_data$Enhancer_State, 
+                                     levels = c("Primed-only Targets", "Active-only Targets"))
+  
+  p <- ggviolin(plot_data, 
+                x = "Enhancer_State", y = "Log2_Value", 
+                fill = "Enhancer_State", 
+                color = "black", alpha = 0.85, trim = TRUE, width = 0.75, 
+                palette = c("#4DBBD5", "#E64B35"), 
+                add = "boxplot", 
+                add.params = list(width = 0.15, fill = "white", color = "black", 
+                                  outlier.shape = NA, size = 0.6)) + 
+    stat_compare_means(method = "wilcox.test", 
+                       comparisons = list(c("Primed-only Targets", "Active-only Targets")),
+                       label = "p.format", bracket.size = 0.6, tip.length = 0.02, size = 5) +
+    labs(title = title_text, x = "", y = y_label) +
+    theme_classic() + 
+    theme(legend.position = "none",
+          plot.title = element_text(hjust = 0.5, face = "bold", size = 14, margin = margin(b=15)),
+          axis.text.x = element_text(size = 13, face = "bold", color = "black"),
+          axis.text.y = element_text(size = 12, color = "black"),
+          axis.title.y = element_text(size = 14, face = "bold", margin = margin(r=10)),
+          axis.line = element_line(linewidth = 0.8, color = "black"),
+          axis.ticks = element_line(linewidth = 0.8, color = "black"),
+          axis.ticks.length = unit(0.2, "cm"))
+  
+  pdf(output_pdf, width = 5, height = 6)
+  print(p)
+  dev.off()
+}
+
+# =====================================================================
+exp_xia <- read.csv("xia_TPM_exp_matrix.csv")
+colnames(exp_xia)[1] <- "Gene_Symbol"
+
+cols_xia <- grep("T$", colnames(exp_xia), value = TRUE)
+mean_xia <- data.frame(Gene_Symbol = exp_xia$Gene_Symbol, 
+                       Mean_Val = rowMeans(exp_xia[, cols_xia], na.rm = TRUE))
+
+plot_data_xia <- bind_rows(
+  mean_xia %>% filter(Gene_Symbol %in% active_specific) %>% mutate(Enhancer_State = "Active-only Targets"),
+  mean_xia %>% filter(Gene_Symbol %in% primed_specific) %>% mutate(Enhancer_State = "Primed-only Targets")
+) %>% mutate(Log2_Value = log2(Mean_Val + 1))
+
+plot_optimized_violin(plot_data_xia, 
+                      title_text = "Transcriptional Output (In-house Cohort)", 
+                      y_label = expression(bold(Log[2]*"(TPM + 1)")), 
+                      output_pdf = "Enhancer_Target_Expression_Violin_Xia1.pdf")
+
+# =====================================================================
+exp_gse <- read.csv("GSE156451_TPM_exp_matrix.csv")
+colnames(exp_gse)[1] <- "Gene_Symbol"
+
+cols_gse <- grep("^T", colnames(exp_gse), value = TRUE)
+mean_gse <- data.frame(Gene_Symbol = exp_gse$Gene_Symbol, 
+                       Mean_Val = rowMeans(exp_gse[, cols_gse], na.rm = TRUE))
+
+plot_data_gse <- bind_rows(
+  mean_gse %>% filter(Gene_Symbol %in% active_specific) %>% mutate(Enhancer_State = "Active-only Targets"),
+  mean_gse %>% filter(Gene_Symbol %in% primed_specific) %>% mutate(Enhancer_State = "Primed-only Targets")
+) %>% mutate(Log2_Value = log2(Mean_Val + 1))
+
+plot_optimized_violin(plot_data_gse, 
+                      title_text = "Transcriptional Output (GSE156451)", 
+                      y_label = expression(bold(Log[2]*"(TPM + 1)")), 
+                      output_pdf = "Enhancer_Target_Expression_Violin_GSE156451-1.pdf")
+# =====================================================================
+
+exp_tcga <- read.table("convert_exp-CRC.txt", sep = "\t", header = TRUE, check.names = FALSE)
+colnames(exp_tcga)[1] <- "Gene_Symbol"
+
+cols_tcga <- grep("^TCGA.*-01", colnames(exp_tcga), value = TRUE)
+
+temp_tcga <- exp_tcga[, cols_tcga]
+temp_tcga[] <- lapply(temp_tcga, as.numeric) 
+
+mean_tcga <- data.frame(Gene_Symbol = exp_tcga$Gene_Symbol, 
+                        Mean_Val = rowMeans(temp_tcga, na.rm = TRUE))
+
+plot_data_tcga <- bind_rows(
+  mean_tcga %>% filter(Gene_Symbol %in% active_specific) %>% mutate(Enhancer_State = "Active-only Targets"),
+  mean_tcga %>% filter(Gene_Symbol %in% primed_specific) %>% mutate(Enhancer_State = "Primed-only Targets")
+) %>% mutate(Log2_Value = log2(Mean_Val + 1))
+
+plot_optimized_violin(plot_data_tcga, 
+                      title_text = "Transcriptional Output (TCGA-CRC)", 
+                      y_label = expression(bold(Log[2]*"(Expression + 1)")), 
+                      output_pdf = "Enhancer_Target_Expression_Violin_TCGA.pdf")
+
+# ============================================================
+# Statistical summary for the three cohorts
+# ============================================================
+
+library(tidyverse)
+
+calculate_statistics <- function(dat, cohort) {
+  
+  dat <- dat %>%
+    filter(is.finite(Log2_Value))
+  
+  active <- dat$Log2_Value[
+    dat$Enhancer_State == "Active-only Targets"
+  ]
+  
+  primed <- dat$Log2_Value[
+    dat$Enhancer_State == "Primed-only Targets"
+  ]
+  
+  test <- wilcox.test(
+    active,
+    primed,
+    alternative = "two.sided",
+    exact = FALSE
+  )
+  
+  data.frame(
+    Cohort = cohort,
+    
+    Active_N = length(active),
+    Primed_N = length(primed),
+    
+    Active_Unique_Genes = n_distinct(
+      dat$Gene_Symbol[
+        dat$Enhancer_State == "Active-only Targets"
+      ]
+    ),
+    
+    Primed_Unique_Genes = n_distinct(
+      dat$Gene_Symbol[
+        dat$Enhancer_State == "Primed-only Targets"
+      ]
+    ),
+    
+    Active_Median = median(active),
+    Primed_Median = median(primed),
+    
+    Active_Q1 = quantile(active, 0.25),
+    Active_Q3 = quantile(active, 0.75),
+    
+    Primed_Q1 = quantile(primed, 0.25),
+    Primed_Q3 = quantile(primed, 0.75),
+    
+    Median_Difference = median(active) - median(primed),
+    
+    W = unname(test$statistic),
+    
+    P_value = test$p.value,
+    
+    Method = "Two-sided Wilcoxon rank-sum test"
+  )
+}
+
+# Three cohorts
+statistics <- bind_rows(
+  calculate_statistics(
+    plot_data_tcga,
+    "TCGA-CRC"
+  ),
+  
+  calculate_statistics(
+    plot_data_xia,
+    "In-house"
+  ),
+  
+  calculate_statistics(
+    plot_data_gse,
+    "GSE156451"
+  )
+  
+)
+
+# BH multiple testing correction
+statistics$FDR <- p.adjust(
+  statistics$P_value,
+  method = "BH"
+)
+
+print(statistics, digits = 16)
+
+write.csv(
+  statistics,
+  "Enhancer_Target_Expression_Statistics.csv",
+  row.names = FALSE
+)
+
+# ============================================================
+# Export original plotting data
+# ============================================================
+
+write.csv(
+  plot_data_tcga,
+  "Enhancer_Target_Expression_TCGA_data.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  plot_data_xia,
+  "Enhancer_Target_Expression_Xia_data.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  plot_data_gse,
+  "Enhancer_Target_Expression_GSE156451_data.csv",
+  row.names = FALSE
+)
