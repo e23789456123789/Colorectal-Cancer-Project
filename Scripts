@@ -254,3 +254,1791 @@ awk '
   rm ${sample}_filtered.bedpe
   
 #3.model construction.
+import argparse
+import csv
+import warnings
+import json
+import logging
+import re
+from pathlib import Path
+
+import joblib
+import optuna
+import numpy as np
+import pandas as pd
+from scipy.stats import ttest_ind
+from scipy.stats import false_discovery_control
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+
+def differential_table(X, y, names, alpha=0.05):
+    """Welch test on observed values; no imputation, BH over testable features."""
+    x = np.asarray(X, dtype=float)
+    y = np.asarray(y, dtype=int)
+    a, b = x[y == 1], x[y == 0]
+    n1, n0 = np.isfinite(a).sum(axis=0), np.isfinite(b).sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        m1, m0 = np.nanmean(a, axis=0), np.nanmean(b, axis=0)
+        t, p = ttest_ind(a, b, axis=0, equal_var=False, nan_policy='omit')
+    p = np.asarray(p, dtype=float)
+    valid = (n1 >= 2) & (n0 >= 2) & np.isfinite(p)
+    p[~valid] = np.nan
+    q = np.full(len(names), np.nan)
+    if valid.any():
+        q[valid] = false_discovery_control(p[valid], method='bh')
+    delta = m1 - m0
+    return pd.DataFrame(dict(Feature=names, Tumor_N=n1, Normal_N=n0,
+                             Tumor_mean=m1, Normal_mean=m0, Delta=delta,
+                             t_statistic=np.where(valid,t,np.nan), P_value=p, FDR=q,
+                             Significant=(q < alpha), Direction=np.where(delta>0,'Up',np.where(delta<0,'Down',np.where(delta==0,'Unchanged','NA')))))
+
+
+class WelchBHSelector(BaseEstimator, TransformerMixin):
+    """Supervised BH + optional L1 reduction; fit only on CV-training fold."""
+    def __init__(self, fdr_alpha=0.05, fallback_n=40, max_features=120, do_l1=True):
+        self.fdr_alpha = fdr_alpha
+        self.fallback_n = fallback_n
+        self.max_features = max_features
+        self.do_l1 = do_l1
+
+    def fit(self, X, y):
+        x = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=int)
+        if x.ndim != 2 or x.shape[1] == 0:
+            raise ValueError('No feature columns supplied')
+        tab = differential_table(x, y, list(range(x.shape[1])), self.fdr_alpha)
+        p = tab.P_value.fillna(1.0).to_numpy()
+        chosen = np.flatnonzero(tab.Significant.to_numpy())
+        self.n_significant_ = len(chosen)
+        self.used_fallback_ = len(chosen) == 0
+        if self.used_fallback_:
+            # Preserve original top-p fallback, but exclude entirely missing/constant columns.
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                usable = np.flatnonzero(np.isfinite(np.nanstd(x, axis=0)) & (np.nanstd(x, axis=0)>0))
+            if not len(usable):
+                raise ValueError('No variable observed feature in this training fold')
+            chosen = usable[np.argsort(p[usable], kind='stable')[:self.fallback_n]]
+        chosen = chosen[np.argsort(p[chosen], kind='stable')]
+        if self.max_features > 0:
+            chosen = chosen[:self.max_features]
+        if self.do_l1 and chosen.size > 1:
+            filled = SimpleImputer(strategy='median', keep_empty_features=True).fit_transform(x[:, chosen])
+            scaled = StandardScaler().fit_transform(filled)
+            model = LogisticRegression(C=0.5, penalty='l1', solver='liblinear', class_weight='balanced',
+                                       random_state=SEED, max_iter=1000)
+            model.fit(scaled, y)
+            idx = np.flatnonzero(model.coef_[0])
+            if len(idx) > 0:
+                chosen = chosen[idx]
+        self.selected_features_idx_ = np.asarray(chosen, dtype=int)
+        return self
+
+    def transform(self, X):
+        return np.asarray(X)[:, self.selected_features_idx_]
+
+
+def build_pipeline(model_name, params=None):
+    if model_name == 'xgboost':
+        clf = XGBClassifier(random_state=SEED, n_jobs=1, eval_metric='logloss', verbosity=0)
+    elif model_name == 'lightgbm':
+        clf = LGBMClassifier(random_state=SEED, n_jobs=1, verbose=-1, class_weight='balanced')
+    elif model_name == 'randomforest':
+        clf = RandomForestClassifier(random_state=SEED, n_jobs=1, class_weight='balanced')
+    elif model_name == 'logistic':
+        clf = LogisticRegression(random_state=SEED, class_weight='balanced', solver='liblinear', max_iter=1500)
+    else:
+        raise ValueError(model_name)
+    pipe = Pipeline([
+        ('selector', WelchBHSelector()),
+        ('imputer', SimpleImputer(strategy='median', keep_empty_features=True)),
+        ('scaler', StandardScaler()),
+        ('clf', clf)
+    ])
+    if params:
+        pipe.set_params(**params)
+    return pipe
+
+
+import os
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+
+ROOT=Path('/public/home/wukangrui/colon_cancer_data')
+BASE=ROOT/'ROC'
+FILES={
+ 'CNV': [('（CNV）CNV_Characteristics_per_region1.csv','Sample',2354)],
+ 'Fragmentation': [('（Fragmentation）df_ratio_per_5mb.csv','id',496)],
+ 'Griffin': [('（Griffin）amplitude.csv','Unnamed: 0',270),('（Griffin）central_coverage.csv','Unnamed: 0',270),('（Griffin）mean_coverage.csv','Unnamed: 0',270)],
+ 'Motif': [('（Motif）Dat_GT__sample.csv','WhichSample',64)],
+ 'SBS': [('（SBS）COSMIC_v3.6_SBS_contribution_counts_samples_x_signatures.tsv','Sample',101)],
+ 'Methylation inference': [('（Methylation inference）cfDNA_global_motif_features_CRC.xlsx','Sample_ID',21)],
+}
+COLORS=['#377EB8','#E69F00','#009E73','#CC79A7','#D55E00','#756BB1']
+COHORT_COLORS={'Train':'#2CA25F','Validation':'#2B8CBE','Test':'#F2B900'}
+SPLITS=['Train','Validation','Test']
+EXPECTED={'Train':(112,125),'Validation':(48,53),'Test':(40,45)}
+
+def canon(s):
+    v=re.sub(r'\.bam$','',str(s).strip(),flags=re.I).lower().replace(' ','')
+    return '21t_plus' if v in ('21+t','21t_plus') else v
+
+def group(s):
+    v=str(s).strip().lower()
+    if v in ('normal','control','healthy','n','0'): return 0
+    if v in ('tumor','tumour','cancer','crc','t','1'): return 1
+    raise ValueError(f'Unknown disease group: {s!r}')
+
+def split(s):
+    v=re.sub(r'[^a-z0-9]','',str(s).lower())
+    if v in ('train','training','internaltrain','internaltrainsamples'): return 'Train'
+    if v in ('validation','val','internalval','internaltest','internaltestsamples','internalvalidation','test'): return 'Validation'
+    if v in ('external','externalsamples','externaltest','externalvalidation','ex','independenttest'): return 'Test'
+    raise ValueError(f'Unknown cohort: {s!r}')
+
+def col(d, aliases):
+    lookup={re.sub(r'[^a-z0-9]','',str(c).lower()):c for c in d}
+    for a in aliases:
+        if a in lookup: return lookup[a]
+    raise ValueError(f'Expected one of {aliases}; actual columns {list(d.columns)}')
+
+def manifest(path, expected_seed=1452946473):
+    d=pd.read_csv(path,sep='\t',dtype=str)
+    sid=col(d,['sampleid','sample','whichsample','id','bam','bamfile','samplename'])
+    gc=col(d,['group','whichgroup','label','type','status','class','disease','sampletype'])
+    # Prefer cohort over split because historical test means internal validation.
+    sc=col(d,['cohort','dataset','split','set','partition'])
+    if d[[sid,gc,sc]].isna().any().any(): raise ValueError('Missing manifest metadata')
+    raw=d[sc].str.strip().str.lower()
+    if {'train','validation','test'}.issubset(set(raw)):
+        ss=raw.map({'train':'Train','validation':'Validation','test':'Test'})
+    else: ss=d[sc].map(split)
+    m=pd.DataFrame({'Sample_ID':d[sid].map(canon),'Label':d[gc].map(group),'Split':ss})
+    seed_cols=[c for c in d.columns if re.sub(r'[^a-z0-9]','',str(c).lower())=='splitseed']
+    if seed_cols:
+        observed=pd.to_numeric(d[seed_cols[0]],errors='raise').unique()
+        if len(observed)!=1 or int(observed[0])!=int(expected_seed):
+            raise ValueError(f'Manifest split seed mismatch: expected {expected_seed}, found {observed}')
+    if m.Sample_ID.duplicated().any() or len(m)!=423: raise ValueError('Expected 423 unique manifest IDs')
+    for k,(n,t) in EXPECTED.items():
+        a=m[m.Split==k].Label.value_counts()
+        if (a.get(0,0),a.get(1,0))!=(n,t): raise ValueError(f'{k}: unexpected cohort counts {a.to_dict()}')
+    m['Original_Sample_ID']=d[sid].astype(str).str.strip()
+    return m.set_index('Sample_ID')
+
+def read_matrix(path,sid,n,meta):
+    if path.suffix=='.xlsx': d=pd.read_excel(path)
+    else: d=pd.read_csv(path,sep='\t' if path.suffix=='.tsv' else ',',low_memory=False)
+    if d[sid].isna().any(): raise ValueError(f'{path}: missing sample IDs')
+    ids=d.pop(sid).map(canon)
+    if ids.duplicated().any(): raise ValueError(f'{path}: duplicate sample ID')
+    d.index=ids
+    if set(d.index)!=set(meta.index): raise ValueError(f'{path}: missing={sorted(set(meta.index)-set(d.index))[:10]}, extra={sorted(set(d.index)-set(meta.index))[:10]}')
+    d=d.loc[meta.index]
+    if 'WhichGroup' in d:
+        if not np.array_equal(d.pop('WhichGroup').map(group),meta.Label): raise ValueError(f'{path}: inconsistent disease labels')
+    if d.shape[1]!=n: raise ValueError(f'{path}: expected {n} features, found {d.shape[1]}')
+    d=d.apply(pd.to_numeric,errors='raise').replace([np.inf,-np.inf],np.nan)
+    return d
+
+def resolve_input_file(inp, expected_name):
+    # Match by the stable filename suffix, ignoring category prefixes such as
+    # （CNV）, （Methylation inference）, and other full-width/ASCII wrappers.
+    exact=inp/expected_name
+    if exact.is_file():
+        return exact
+    matches=sorted(p for p in inp.iterdir()
+                   if p.is_file() and p.name.endswith(expected_name))
+    if len(matches)==1:
+        return matches[0]
+    if len(matches)>1:
+        raise FileExistsError(
+            f'Ambiguous input for {expected_name}: {[p.name for p in matches]}')
+    raise FileNotFoundError(
+        f'Cannot find {expected_name} in {inp}. '
+        f'Files present: {[p.name for p in inp.iterdir() if p.is_file()]}')
+
+def load_all(inp,meta,out):
+    matrices={}; audit=[]
+    for name, files in FILES.items():
+        parts=[]
+        for f,sid,n in files:
+            path=resolve_input_file(inp,f)
+            print(f'[{name}] input: {path.name}',flush=True)
+            x=read_matrix(path,sid,n,meta)
+            if n is not None and x.shape[1]!=n:
+                raise ValueError(f'{path}: expected {n} features, found {x.shape[1]}')
+            audit.append(dict(Modality=name,File=path.name,Samples=len(x),Features=x.shape[1],Missing=int(x.isna().sum().sum()),Constant=int((x.nunique()<=1).sum())))
+            if name=='Griffin': x=x.add_prefix(Path(f).stem.split('）')[-1]+'__')
+            parts.append(x)
+        matrices[name]=pd.concat(parts,axis=1)
+    pd.DataFrame(audit).to_csv(out/'feature_input_audit.tsv',sep='\t',index=False)
+    return matrices
+
+def ci(y,p,n=2000):
+    rng=np.random.default_rng(SEED)
+    a=np.flatnonzero(y==0); b=np.flatnonzero(y==1)
+    vals=[]
+    for _ in range(n):
+        i=np.r_[rng.choice(a,len(a),replace=True),rng.choice(b,len(b),replace=True)]
+        vals.append(roc_auc_score(y[i],p[i]))
+    return np.quantile(vals,[.025,.975])
+
+def fonts():
+    folder=Path('/public/home/wukangrui/miniconda3/envs/sbs96/fonts')
+    for f,weight,style in [('arial.ttf','normal','normal'),('arialbd.ttf','bold','normal'),('ariali.ttf','normal','italic'),('arialbi.ttf','bold','italic')]:
+        p=folder/f
+        if not p.is_file(): raise FileNotFoundError(p)
+        font_manager.fontManager.addfont(str(p))
+        resolved=font_manager.findfont(font_manager.FontProperties(family='Arial',weight=weight,style=style),fallback_to_default=False)
+        if Path(resolved).resolve()!=p.resolve(): raise RuntimeError(f'Arial verification failed: {resolved} != {p}')
+    plt.rcParams.update({'font.family':'Arial','pdf.fonttype':42,'ps.fonttype':42,'font.size':12,'axes.labelsize':14,'axes.titlesize':15,'legend.fontsize':10,'axes.linewidth':1.1})
+
+def trial_params(trial, model_name):
+    if model_name == 'xgboost':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 50, 250),
+                    clf__max_depth=trial.suggest_int('max_depth', 2, 6),
+                    clf__learning_rate=trial.suggest_float('learning_rate', 0.02, 0.2, log=True),
+                    clf__subsample=trial.suggest_float('subsample', 0.7, 1.0))
+    if model_name == 'lightgbm':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 50, 250),
+                    clf__max_depth=trial.suggest_int('max_depth', 2, 8),
+                    clf__learning_rate=trial.suggest_float('learning_rate', 0.02, 0.2, log=True),
+                    clf__num_leaves=trial.suggest_int('num_leaves', 7, 31))
+    if model_name == 'randomforest':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 100, 350),
+                    clf__max_depth=trial.suggest_int('max_depth', 3, 12),
+                    clf__min_samples_leaf=trial.suggest_int('min_samples_leaf', 1, 5))
+    return dict(clf__C=trial.suggest_float('C', 1e-3, 10.0, log=True),
+                clf__penalty=trial.suggest_categorical('penalty', ['l1', 'l2']))
+
+
+TRIALS = {name: (10 if name in ('CNV', 'Methylation inference') else 20) for name in FILES}
+
+def tune_templates(x, y, tr, audit):
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    cv=StratifiedKFold(n_splits=5,shuffle=True,random_state=SEED)
+    sel={'selector__fdr_alpha':.05,'selector__fallback_n':40,
+         'selector__max_features':0,'selector__do_l1':False}
+    templates={}; comparisons=[]
+    for name in FILES:
+        xt=x[name].iloc[tr]; yy=y[tr]; best=None
+        safe=name.replace(' ','_')
+        for model_name in ['logistic','randomforest','xgboost','lightgbm']:
+            def objective(trial):
+                model=build_pipeline(model_name,{**sel,**trial_params(trial,model_name)})
+                return float(cross_val_score(model,xt,yy,cv=cv,scoring='roc_auc',n_jobs=1,error_score='raise').mean())
+            study=optuna.create_study(direction='maximize',sampler=optuna.samplers.TPESampler(seed=SEED))
+            study.optimize(objective,n_trials=TRIALS[name])
+            params={**sel,**{'clf__'+k:v for k,v in study.best_params.items()}}
+            study.trials_dataframe().to_csv(audit/f'{safe}_{model_name}_optuna.tsv',sep='\t',index=False)
+            comparisons.append(dict(Modality=name,Model=model_name,Trials=TRIALS[name],Mean_CV_AUC=study.best_value,Parameters=json.dumps(params)))
+            if best is None or study.best_value>best[0]: best=(study.best_value,model_name,params)
+            print(f'{name} {model_name}: {TRIALS[name]} trials, CV AUC={study.best_value:.6f}',flush=True)
+        score,mname,params=best
+        templates[name]=build_pipeline(mname,params)
+        (audit/f'{safe}_best_config.json').write_text(json.dumps(dict(model=mname,cv_auc=score,params=params,trials=TRIALS[name]),indent=2))
+    pd.DataFrame(comparisons).to_csv(audit/'base_model_comparison.tsv',sep='\t',index=False)
+    return templates
+
+def base_scores(templates, x, y, fit, targets, folds=5):
+    # All supervised preprocessing is fitted independently inside each fold.
+    cv=StratifiedKFold(n_splits=folds,shuffle=True,random_state=SEED)
+    oof=np.empty((len(fit),len(FILES)))
+    scores=[np.empty((len(idx),len(FILES))) for idx in targets]
+    fitted={}
+    for j,name in enumerate(FILES):
+        a=x[name]
+        est=clone(templates[name])
+        oof[:,j]=cross_val_predict(est,a.iloc[fit],y[fit],cv=cv,
+                                  method='predict_proba',n_jobs=1)[:,1]
+        est.fit(a.iloc[fit],y[fit])
+        for idx,z in zip(targets,scores):
+            z[:,j]=est.predict_proba(a.iloc[idx])[:,1]
+        fitted[name]=est
+    for z in [oof,*scores]:
+        if not np.isfinite(z).all() or ((z<0)|(z>1)).any():
+            raise ValueError('Invalid base scores')
+    return oof,scores,fitted
+
+
+def panel(out,filename,title,curves,comparison=False):
+    fig,ax=plt.subplots(figsize=(8.5,8.5),facecolor='white')
+    fig.subplots_adjust(left=.135,right=.975,bottom=.115,top=.900)
+    ax.set(xlim=(0,1),ylim=(0,1),xlabel='False Positive Rate',ylabel='True Positive Rate')
+    ax.set_title(title,pad=15,weight='normal',fontsize=19)
+    ax.set_aspect('equal',adjustable='box')
+    ax.set_xticks(np.linspace(0,1,6)); ax.set_yticks(np.linspace(0,1,6))
+    ax.plot([0,1],[0,1],'--',color='#858585',lw=1.4,zorder=1)
+    for name,color,d in curves:
+        f,t,_=roc_curve(d.Label,d.Probability,drop_intermediate=False)
+        a,lo,hi=[float(d[c].iloc[0]) for c in ['AUC','CI_low','CI_high']]
+        label=f'{name} AUC={a:.3f}, 95% CI {lo:.3f}-{hi:.3f}'
+        ax.step(f,t,where='post',color=color,lw=3.2 if name=='Stacked' else 2.8,
+                label=label,zorder=4 if name=='Stacked' else 3)
+    ax.legend(loc='lower right',bbox_to_anchor=(.995,.018),frameon=False,
+              fontsize=8.8 if comparison else 10.2,handlelength=2.6,labelspacing=.72,borderaxespad=0)
+    fig.savefig(out/f'{filename}.pdf',metadata={'Title':title})
+    fig.savefig(out/f'{filename}.png',dpi=600)
+    plt.close(fig)
+
+PREFIX = 'Stacking_Optimize_ROC'
+STRATEGIES = ('Random_Forest','LR_C0.1','LR_C1.0','Mean_Probability')
+def candidates():
+    names=list(FILES)
+    subsets={'All6':names}
+    subsets.update({'No_'+n.replace(' ','_'):[m for m in names if m!=n] for n in names})
+    return [(f'{k}__{strategy}',k,strategy,mods,[names.index(m) for m in mods])
+            for k,mods in subsets.items() for strategy in STRATEGIES]
+
+def fit_meta(strategy,z,y):
+    if strategy=='Mean_Probability': return None
+    if strategy=='Random_Forest':
+        m=RandomForestClassifier(n_estimators=250,max_depth=5,min_samples_split=5,
+             min_samples_leaf=3,max_features='sqrt',class_weight='balanced',random_state=SEED,n_jobs=1)
+    else:
+        m=LogisticRegression(C={'LR_C0.1':0.1,'LR_C1.0':1.0}[strategy],
+              solver='liblinear',penalty='l2',class_weight='balanced',random_state=SEED,max_iter=2000)
+    return m.fit(z,y)
+
+def predict_meta(model,z):
+    p=z.mean(axis=1) if model is None else model.predict_proba(z)[:,1]
+    if not np.isfinite(p).all() or ((p<0)|(p>1)).any(): raise ValueError('Invalid meta probability')
+    return p
+
+def bootstrap_weights(y,n=2000):
+    # Same stratified resampling and RNG sequence as earlier ci().
+    rng=np.random.default_rng(SEED)
+    a=np.flatnonzero(y==0); b=np.flatnonzero(y==1)
+    wa=np.empty((n,len(a))); wb=np.empty((n,len(b)))
+    for i in range(n):
+        wa[i]=np.bincount(rng.choice(len(a),len(a),replace=True),minlength=len(a))
+        wb[i]=np.bincount(rng.choice(len(b),len(b),replace=True),minlength=len(b))
+    return a,b,wa,wb
+
+def fast_ci(p,weights):
+    a,b,wa,wb=weights
+    diff=p[b,None]-p[None,a]
+    wins=(diff>0).astype(float)+0.5*(diff==0)
+    vals=((wb@wins)*wa).sum(axis=1)/(len(a)*len(b))
+    return np.quantile(vals,[.025,.975])
+
+def main():
+    ap=argparse.ArgumentParser(description='28 CRC stacking candidates (6 modalities); fixed split seed 1452946473')
+    ap.add_argument('--input',type=Path,default=BASE/'Input')
+    ap.add_argument('--manifest',type=Path,default=BASE/'Input'/'manifest_split_1452946473.tsv')
+    ap.add_argument('--output',type=Path,default=BASE/'result'/'Test1218')
+    ap.add_argument('--check-only',action='store_true')
+    ap.add_argument('--split-seed',type=int,default=1452946473,
+                    help='Internal Train/Validation partition seed used to generate the supplied manifest')
+    args=ap.parse_args()
+    out=args.output; out.mkdir(parents=True,exist_ok=True)
+    meta=manifest(args.manifest, expected_seed=args.split_seed)
+    audit=out/(PREFIX+'_QC'); audit.mkdir(exist_ok=True)
+    x=load_all(args.input,meta,audit)
+    fonts()
+    specs=candidates()
+    assert len(specs)==28 and len({s[0] for s in specs})==28
+    print('QC passed:',{k:v.shape for k,v in x.items()},'Candidates:',len(specs),
+          'SPLIT_SEED:',args.split_seed,'SEED:',SEED,'OUTER_SEED:',OUTER_SEED,flush=True)
+    if args.check_only: return
+    y=meta.Label.to_numpy(dtype=int)
+    ids={k:np.flatnonzero(meta.Split.eq(k).to_numpy()) for k in SPLITS}
+    tr,va,te=[ids[k] for k in SPLITS]
+    templates=tune_templates(x,y,tr,audit)
+    outer=StratifiedKFold(n_splits=5,shuffle=True,random_state=OUTER_SEED)
+    train={s[0]:np.full(len(tr),np.nan) for s in specs}
+    fold_id=np.zeros(len(tr),dtype=int)
+    outer_base=np.full((len(tr),len(FILES)),np.nan)
+    for fold,(a,b) in enumerate(outer.split(tr,y[tr]),1):
+        print(f'Outer fold {fold}/5: fitting six base models',flush=True)
+        z,(zt,),_=base_scores(templates,x,y,tr[a],[tr[b]])
+        for name,subset,strategy,mods,cols in specs:
+            m=fit_meta(strategy,z[:,cols],y[tr[a]])
+            train[name][b]=predict_meta(m,zt[:,cols])
+        outer_base[b]=zt; fold_id[b]=fold
+        print(f'Outer fold {fold}/5 complete: 28 candidates',flush=True)
+    if not fold_id.all() or not np.isfinite(outer_base).all() or any(not np.isfinite(p).all() for p in train.values()):
+        raise ValueError('Incomplete outer OOF')
+    aucs={name:roc_auc_score(y[tr],p) for name,p in train.items()}
+    # Rank using only training data; deterministic tie break follows ovarian code.
+    ranked=sorted(specs,key=lambda s:(-aucs[s[0]],len(s[3]),s[0]))
+    winner=ranked[0][0]
+    ranks={s[0]:i for i,s in enumerate(ranked,1)}
+    print(f'Locked winner (training only): {winner}, AUC={aucs[winner]:.6f}',flush=True)
+    (out/(PREFIX+'_selection.json')).write_text(json.dumps({
+        'winner':winner,'criterion':'max pooled training outer OOF AUC; ties fewer modalities then name',
+        'training_auc':aucs[winner],'locked_before_validation_test_scoring':True},indent=2))
+    print('Full training refit of six base models',flush=True)
+    z,(zv,ze),fitted=base_scores(templates,x,y,tr,[va,te])
+    weights={k:bootstrap_weights(y[idx]) for k,idx in ids.items()}
+    pred=[]; summaries=[]; coords=[]; models={}
+    for name,subset,strategy,mods,cols in ranked:
+        m=fit_meta(strategy,z[:,cols],y[tr]); models[name]=m
+        probs={'Train':train[name],'Validation':predict_meta(m,zv[:,cols]),'Test':predict_meta(m,ze[:,cols])}
+        for k,idx in ids.items():
+            yy=y[idx]; p=probs[k]; auc=roc_auc_score(yy,p); lo,hi=fast_ci(p,weights[k])
+            row=dict(Candidate=name,Subset=subset,Strategy=strategy,Modalities=';'.join(mods),
+                     N_modalities=len(mods),Train_rank=ranks[name],Selected=name==winner,
+                     Split=k,N=len(idx),AUC=auc,CI_low=lo,CI_high=hi)
+            summaries.append(row)
+            pred.append(meta.iloc[idx].reset_index().assign(Candidate=name,Subset=subset,Strategy=strategy,
+                       Modality='Stacked',Model=strategy,Probability=p,AUC=auc,CI_low=lo,CI_high=hi))
+            if name==winner:
+                f,t,th=roc_curve(yy,p,drop_intermediate=False)
+                coords.append(pd.DataFrame(dict(Split=k,FPR=f,TPR=t,Threshold=th)))
+        print(f'Candidate {ranks[name]}/28 finished: {name}',flush=True)
+    summary=pd.DataFrame(summaries)
+    predictions=pd.concat(pred,ignore_index=True)
+    summary.to_csv(out/(PREFIX+'_AUC_summary.tsv'),sep='\t',index=False)
+    predictions.to_csv(out/(PREFIX+'_all_predictions.tsv'),sep='\t',index=False)
+    leaderboard=summary.pivot(index='Candidate',columns='Split',values='AUC').reset_index()
+    info=summary[summary.Split=='Train'][['Candidate','Subset','Strategy','Modalities','N_modalities','Train_rank','Selected']]
+    leaderboard=info.merge(leaderboard,on='Candidate').sort_values('Train_rank')
+    leaderboard.to_csv(out/(PREFIX+'_leaderboard_train_only.tsv'),sep='\t',index=False)
+    p=predictions[predictions.Candidate==winner].copy()
+    p.to_csv(out/(PREFIX+'_predictions.tsv'),sep='\t',index=False)
+    pd.concat(coords).to_csv(out/(PREFIX+'_coordinates.tsv'),sep='\t',index=False)
+    for k in SPLITS:
+        row=summary[(summary.Candidate==winner)&(summary.Split==k)].iloc[0]
+        print(f'{k}: AUC={row.AUC:.3f}, 95% CI {row.CI_low:.3f}-{row.CI_high:.3f}',flush=True)
+    scores=[pd.concat([meta.iloc[ids[k]].reset_index(),pd.DataFrame(v,columns=list(FILES))],axis=1)
+            for k,v in zip(SPLITS,[z,zv,ze])]
+    pd.concat(scores).to_csv(out/(PREFIX+'_meta_input.tsv'),sep='\t',index=False)
+    pd.concat([meta.iloc[tr].reset_index().assign(Outer_fold=fold_id),
+               pd.DataFrame(outer_base,columns=list(FILES))],axis=1).to_csv(out/(PREFIX+'_outer_OOF_base_scores.tsv'),sep='\t',index=False)
+    _,subset,strategy,mods,cols=ranked[0]
+    m=models[winner]
+    joblib.dump(dict(base_models={k:fitted[k] for k in mods},meta_model=m,meta_strategy=strategy,
+                 modalities=mods,feature_names={k:list(x[k].columns) for k in mods}),
+                 out/(PREFIX+'_final_model.joblib'))
+    if m is None:
+        effects=pd.DataFrame({'Modality':mods,'Equal_weight':1/len(mods)})
+    elif hasattr(m,'coef_'):
+        effects=pd.DataFrame({'Modality':mods,'Coefficient':m.coef_[0]})
+    else:
+        effects=pd.DataFrame({'Modality':mods,'Feature_importance':m.feature_importances_})
+    effects.to_csv(out/(PREFIX+'_meta_effects.tsv'),sep='\t',index=False)
+    (out/(PREFIX+'_method.json')).write_text(json.dumps(dict(
+        split_seed=args.split_seed,seed=SEED,outer_seed=OUTER_SEED,outer_folds=5,inner_folds=5,bootstrap=2000,
+        candidates=28,winner=winner,modalities=mods,strategy=strategy,optuna_trials=TRIALS,
+        caveat='Base settings selected in this run on full training cohort; winner selected by maximum outer OOF AUC across 28 candidates, so selected training AUC and CI are not unbiased selection-adjusted estimates. Validation and external data were not used for this run selection, but were viewed in earlier work. Six single-modality curves use newly generated five-fold Step1 OOF, not the same outer splits. Bootstrap conditions on predicted scores.'),indent=2))
+    base_rows=[]
+    for j,name in enumerate(FILES):
+        est=fitted[name]
+        safe=name.replace(' ','_')
+        selector=est.named_steps['selector']
+        pd.DataFrame({'Feature':x[name].columns[selector.selected_features_idx_]}).to_csv(audit/f'{safe}_selected_features.tsv',sep='\t',index=False)
+        for k,idx,values in zip(SPLITS,[tr,va,te],[z,zv,ze]):
+            prob=values[:,j]; auc=roc_auc_score(y[idx],prob); lo,hi=fast_ci(prob,weights[k])
+            base_rows.append(meta.iloc[idx].reset_index().assign(Modality=name,Probability=prob,AUC=auc,CI_low=lo,CI_high=hi))
+    base_predictions=pd.concat(base_rows,ignore_index=True)
+    base_predictions.to_csv(audit/'base_predictions.tsv',sep='\t',index=False)
+    curves=[(n,c,base_predictions[(base_predictions.Modality==n)&(base_predictions.Split=='Train')]) for n,c in zip(FILES,COLORS)]
+    curves.append(('Stacked','#202020',p[p.Split=='Train']))
+    panel(out,'01_Six_features_Stacked_Optimize_ROC','ROC Curves (Training)',curves,True)
+    panel(out,'02_Stacking_Optimize_ROC_Curves','Stacking ROC Curves',[(k,COHORT_COLORS[k],p[p.Split==k]) for k in SPLITS])
+    print('COMPLETE',flush=True)
+
+if __name__=='__main__':
+    main()
+
+import argparse
+import csv
+import warnings
+import json
+import logging
+import re
+from pathlib import Path
+
+import joblib
+import optuna
+import numpy as np
+import pandas as pd
+from scipy.stats import ttest_ind
+from scipy.stats import false_discovery_control
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+
+def differential_table(X, y, names, alpha=0.05):
+    """Welch test on observed values; no imputation, BH over testable features."""
+    x = np.asarray(X, dtype=float)
+    y = np.asarray(y, dtype=int)
+    a, b = x[y == 1], x[y == 0]
+    n1, n0 = np.isfinite(a).sum(axis=0), np.isfinite(b).sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        m1, m0 = np.nanmean(a, axis=0), np.nanmean(b, axis=0)
+        t, p = ttest_ind(a, b, axis=0, equal_var=False, nan_policy='omit')
+    p = np.asarray(p, dtype=float)
+    valid = (n1 >= 2) & (n0 >= 2) & np.isfinite(p)
+    p[~valid] = np.nan
+    q = np.full(len(names), np.nan)
+    if valid.any():
+        q[valid] = false_discovery_control(p[valid], method='bh')
+    delta = m1 - m0
+    return pd.DataFrame(dict(Feature=names, Tumor_N=n1, Normal_N=n0,
+                             Tumor_mean=m1, Normal_mean=m0, Delta=delta,
+                             t_statistic=np.where(valid,t,np.nan), P_value=p, FDR=q,
+                             Significant=(q < alpha), Direction=np.where(delta>0,'Up',np.where(delta<0,'Down',np.where(delta==0,'Unchanged','NA')))))
+
+
+class WelchBHSelector(BaseEstimator, TransformerMixin):
+    """Supervised BH + optional L1 reduction; fit only on CV-training fold."""
+    def __init__(self, fdr_alpha=0.05, fallback_n=40, max_features=120, do_l1=True):
+        self.fdr_alpha = fdr_alpha
+        self.fallback_n = fallback_n
+        self.max_features = max_features
+        self.do_l1 = do_l1
+
+    def fit(self, X, y):
+        x = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=int)
+        if x.ndim != 2 or x.shape[1] == 0:
+            raise ValueError('No feature columns supplied')
+        tab = differential_table(x, y, list(range(x.shape[1])), self.fdr_alpha)
+        p = tab.P_value.fillna(1.0).to_numpy()
+        chosen = np.flatnonzero(tab.Significant.to_numpy())
+        self.n_significant_ = len(chosen)
+        self.used_fallback_ = len(chosen) == 0
+        if self.used_fallback_:
+            # Preserve original top-p fallback, but exclude entirely missing/constant columns.
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                usable = np.flatnonzero(np.isfinite(np.nanstd(x, axis=0)) & (np.nanstd(x, axis=0)>0))
+            if not len(usable):
+                raise ValueError('No variable observed feature in this training fold')
+            chosen = usable[np.argsort(p[usable], kind='stable')[:self.fallback_n]]
+        chosen = chosen[np.argsort(p[chosen], kind='stable')]
+        if self.max_features > 0:
+            chosen = chosen[:self.max_features]
+        if self.do_l1 and chosen.size > 1:
+            filled = SimpleImputer(strategy='median', keep_empty_features=True).fit_transform(x[:, chosen])
+            scaled = StandardScaler().fit_transform(filled)
+            model = LogisticRegression(C=0.5, penalty='l1', solver='liblinear', class_weight='balanced',
+                                       random_state=SEED, max_iter=1000)
+            model.fit(scaled, y)
+            idx = np.flatnonzero(model.coef_[0])
+            if len(idx) > 0:
+                chosen = chosen[idx]
+        self.selected_features_idx_ = np.asarray(chosen, dtype=int)
+        return self
+
+    def transform(self, X):
+        return np.asarray(X)[:, self.selected_features_idx_]
+
+
+def build_pipeline(model_name, params=None):
+    if model_name == 'xgboost':
+        clf = XGBClassifier(random_state=SEED, n_jobs=1, eval_metric='logloss', verbosity=0)
+    elif model_name == 'lightgbm':
+        clf = LGBMClassifier(random_state=SEED, n_jobs=1, verbose=-1, class_weight='balanced')
+    elif model_name == 'randomforest':
+        clf = RandomForestClassifier(random_state=SEED, n_jobs=1, class_weight='balanced')
+    elif model_name == 'logistic':
+        clf = LogisticRegression(random_state=SEED, class_weight='balanced', solver='liblinear', max_iter=1500)
+    else:
+        raise ValueError(model_name)
+    pipe = Pipeline([
+        ('selector', WelchBHSelector()),
+        ('imputer', SimpleImputer(strategy='median', keep_empty_features=True)),
+        ('scaler', StandardScaler()),
+        ('clf', clf)
+    ])
+    if params:
+        pipe.set_params(**params)
+    return pipe
+
+
+import os
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+
+ROOT=Path('/public/home/wukangrui/colon_cancer_data')
+BASE=ROOT/'ROC'
+FILES={
+ 'CNV': [('（CNV）CNV_Characteristics_per_region1.csv','Sample',2354)],
+ 'Fragmentation': [('（Fragmentation）df_ratio_per_5mb.csv','id',496)],
+ 'Griffin': [('（Griffin）amplitude.csv','Unnamed: 0',270),('（Griffin）central_coverage.csv','Unnamed: 0',270),('（Griffin）mean_coverage.csv','Unnamed: 0',270)],
+ 'Motif': [('（Motif）Dat_GT__sample.csv','WhichSample',64)],
+ 'SBS': [('（SBS）COSMIC_v3.6_SBS_contribution_counts_samples_x_signatures.tsv','Sample',101)],
+ 'Methylation inference': [('（Methylation inference）cfDNA_global_motif_features_CRC.xlsx','Sample_ID',21)],
+ 'Excel': [('（Excel）EXCEL_matrix.csv',None,None)],
+ 'IwFAF': [('（IwFAF）colon_cancer-iwFAF.xlsx',None,None)]
+}
+COLORS=['#377EB8','#E69F00','#009E73','#CC79A7','#D55E00','#756BB1','#8C6D31','#17A2B8']
+COHORT_COLORS={'Train':'#2CA25F','Validation':'#2B8CBE','Test':'#F2B900'}
+SPLITS=['Train','Validation','Test']
+EXPECTED={'Train':(112,125),'Validation':(48,53),'Test':(40,45)}
+
+def canon(s):
+    v=re.sub(r'\.bam$','',str(s).strip(),flags=re.I).lower().replace(' ','')
+    return '21t_plus' if v in ('21+t','21t_plus') else v
+
+def group(s):
+    v=str(s).strip().lower()
+    if v in ('normal','control','healthy','n','0'): return 0
+    if v in ('tumor','tumour','cancer','crc','t','1'): return 1
+    raise ValueError(f'Unknown disease group: {s!r}')
+
+def split(s):
+    v=re.sub(r'[^a-z0-9]','',str(s).lower())
+    if v in ('train','training','internaltrain','internaltrainsamples'): return 'Train'
+    if v in ('validation','val','internalval','internaltest','internaltestsamples','internalvalidation','test'): return 'Validation'
+    if v in ('external','externalsamples','externaltest','externalvalidation','ex','independenttest'): return 'Test'
+    raise ValueError(f'Unknown cohort: {s!r}')
+
+def col(d, aliases):
+    lookup={re.sub(r'[^a-z0-9]','',str(c).lower()):c for c in d}
+    for a in aliases:
+        if a in lookup: return lookup[a]
+    raise ValueError(f'Expected one of {aliases}; actual columns {list(d.columns)}')
+
+def manifest(path, expected_seed=1452946473):
+    d=pd.read_csv(path,sep='\t',dtype=str)
+    sid=col(d,['sampleid','sample','whichsample','id','bam','bamfile','samplename'])
+    gc=col(d,['group','whichgroup','label','type','status','class','disease','sampletype'])
+    # Prefer cohort over split because historical test means internal validation.
+    sc=col(d,['cohort','dataset','split','set','partition'])
+    if d[[sid,gc,sc]].isna().any().any(): raise ValueError('Missing manifest metadata')
+    raw=d[sc].str.strip().str.lower()
+    if {'train','validation','test'}.issubset(set(raw)):
+        ss=raw.map({'train':'Train','validation':'Validation','test':'Test'})
+    else: ss=d[sc].map(split)
+    m=pd.DataFrame({'Sample_ID':d[sid].map(canon),'Label':d[gc].map(group),'Split':ss})
+    seed_cols=[c for c in d.columns if re.sub(r'[^a-z0-9]','',str(c).lower())=='splitseed']
+    if seed_cols:
+        observed=pd.to_numeric(d[seed_cols[0]],errors='raise').unique()
+        if len(observed)!=1 or int(observed[0])!=int(expected_seed):
+            raise ValueError(f'Manifest split seed mismatch: expected {expected_seed}, found {observed}')
+    if m.Sample_ID.duplicated().any() or len(m)!=423: raise ValueError('Expected 423 unique manifest IDs')
+    for k,(n,t) in EXPECTED.items():
+        a=m[m.Split==k].Label.value_counts()
+        if (a.get(0,0),a.get(1,0))!=(n,t): raise ValueError(f'{k}: unexpected cohort counts {a.to_dict()}')
+    m['Original_Sample_ID']=d[sid].astype(str).str.strip()
+    return m.set_index('Sample_ID')
+
+def read_matrix(path,sid,n,meta):
+    if path.suffix=='.xlsx': d=pd.read_excel(path)
+    else: d=pd.read_csv(path,sep='\t' if path.suffix=='.tsv' else ',',low_memory=False)
+    if d[sid].isna().any(): raise ValueError(f'{path}: missing sample IDs')
+    ids=d.pop(sid).map(canon)
+    if ids.duplicated().any(): raise ValueError(f'{path}: duplicate sample ID')
+    d.index=ids
+    if set(d.index)!=set(meta.index): raise ValueError(f'{path}: missing={sorted(set(meta.index)-set(d.index))[:10]}, extra={sorted(set(d.index)-set(meta.index))[:10]}')
+    d=d.loc[meta.index]
+    if 'WhichGroup' in d:
+        if not np.array_equal(d.pop('WhichGroup').map(group),meta.Label): raise ValueError(f'{path}: inconsistent disease labels')
+    if d.shape[1]!=n: raise ValueError(f'{path}: expected {n} features, found {d.shape[1]}')
+    d=d.apply(pd.to_numeric,errors='raise').replace([np.inf,-np.inf],np.nan)
+    return d
+
+def read_matrix_auto(path,meta):
+    # Identify the sample-ID column by exact matching to all 423 manifest IDs.
+    if path.suffix.lower()=='.xlsx':
+        d=pd.read_excel(path)
+    else:
+        d=pd.read_csv(path,sep='\t' if path.suffix.lower()=='.tsv' else ',',low_memory=False)
+    if d.empty:
+        raise ValueError(f'{path}: matrix is empty')
+    aliases=['sampleid','sample','whichsample','id','bam','bamfile','samplename','unnamed0']
+    lookup={re.sub(r'[^a-z0-9]','',str(c).lower()):c for c in d.columns}
+    candidates=[]
+    for a in aliases:
+        if a in lookup and lookup[a] not in candidates:
+            candidates.append(lookup[a])
+    candidates += [c for c in d.columns if c not in candidates]
+    chosen=None
+    target=set(meta.index)
+    for c in candidates:
+        vals=d[c].dropna().astype(str).map(canon)
+        if len(vals)==423 and vals.is_unique and set(vals)==target:
+            chosen=c
+            break
+    if chosen is None:
+        diagnostics=[]
+        for c in candidates:
+            vals=d[c].dropna().astype(str).map(canon)
+            overlap=len(set(vals)&target)
+            if overlap:
+                diagnostics.append((str(c),overlap,len(vals)))
+        raise ValueError(f'{path}: no sample-ID column exactly matching all 423 manifest samples. Best overlaps: {sorted(diagnostics,key=lambda x:-x[1])[:5]}')
+    ids=d.pop(chosen).astype(str).map(canon)
+    d.index=ids
+    d=d.loc[meta.index]
+    metadata_aliases={'whichgroup','group','label','type','status','class','disease','sampletype',
+        'cohort','dataset','split','set','partition','splitseed','sampleid','sample',
+        'whichsample','id','bam','bamfile','samplename'}
+    for c in list(d.columns):
+        key=re.sub(r'[^a-z0-9]','',str(c).lower())
+        if key in metadata_aliases:
+            if key in {'whichgroup','group','label','type','status','class','disease','sampletype'}:
+                observed=d[c].map(group)
+                if not np.array_equal(observed.to_numpy(),meta.Label.to_numpy()):
+                    raise ValueError(f'{path}: disease labels in {c} disagree with manifest')
+            d=d.drop(columns=c)
+    if d.shape[1]==0:
+        raise ValueError(f'{path}: no feature columns remain after removing metadata')
+    d=d.apply(pd.to_numeric,errors='raise').replace([np.inf,-np.inf],np.nan)
+    return d
+
+def resolve_input_file(inp, expected_name):
+    # Match by the stable filename suffix, ignoring category prefixes such as
+    # （CNV）, （Methylation inference）, and other full-width/ASCII wrappers.
+    exact=inp/expected_name
+    if exact.is_file():
+        return exact
+    matches=sorted(p for p in inp.iterdir()
+                   if p.is_file() and p.name.endswith(expected_name))
+    if len(matches)==1:
+        return matches[0]
+    if len(matches)>1:
+        raise FileExistsError(
+            f'Ambiguous input for {expected_name}: {[p.name for p in matches]}')
+    raise FileNotFoundError(
+        f'Cannot find {expected_name} in {inp}. '
+        f'Files present: {[p.name for p in inp.iterdir() if p.is_file()]}')
+
+def load_all(inp,meta,out):
+    matrices={}; audit=[]
+    for name, files in FILES.items():
+        parts=[]
+        for f,sid,n in files:
+            path=resolve_input_file(inp,f)
+            print(f'[{name}] input: {path.name}',flush=True)
+            x=read_matrix_auto(path,meta) if sid is None else read_matrix(path,sid,n,meta)
+            if n is not None and x.shape[1]!=n:
+                raise ValueError(f'{path}: expected {n} features, found {x.shape[1]}')
+            audit.append(dict(Modality=name,File=path.name,Samples=len(x),Features=x.shape[1],Missing=int(x.isna().sum().sum()),Constant=int((x.nunique()<=1).sum())))
+            if name=='Griffin': x=x.add_prefix(Path(f).stem.split('）')[-1]+'__')
+            parts.append(x)
+        matrices[name]=pd.concat(parts,axis=1)
+    pd.DataFrame(audit).to_csv(out/'feature_input_audit.tsv',sep='\t',index=False)
+    return matrices
+
+def ci(y,p,n=2000):
+    rng=np.random.default_rng(SEED)
+    a=np.flatnonzero(y==0); b=np.flatnonzero(y==1)
+    vals=[]
+    for _ in range(n):
+        i=np.r_[rng.choice(a,len(a),replace=True),rng.choice(b,len(b),replace=True)]
+        vals.append(roc_auc_score(y[i],p[i]))
+    return np.quantile(vals,[.025,.975])
+
+def fonts():
+    folder=Path('/public/home/wukangrui/miniconda3/envs/sbs96/fonts')
+    for f,weight,style in [('arial.ttf','normal','normal'),('arialbd.ttf','bold','normal'),('ariali.ttf','normal','italic'),('arialbi.ttf','bold','italic')]:
+        p=folder/f
+        if not p.is_file(): raise FileNotFoundError(p)
+        font_manager.fontManager.addfont(str(p))
+        resolved=font_manager.findfont(font_manager.FontProperties(family='Arial',weight=weight,style=style),fallback_to_default=False)
+        if Path(resolved).resolve()!=p.resolve(): raise RuntimeError(f'Arial verification failed: {resolved} != {p}')
+    plt.rcParams.update({'font.family':'Arial','pdf.fonttype':42,'ps.fonttype':42,'font.size':12,'axes.labelsize':14,'axes.titlesize':15,'legend.fontsize':10,'axes.linewidth':1.1})
+
+def trial_params(trial, model_name):
+    if model_name == 'xgboost':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 50, 250),
+                    clf__max_depth=trial.suggest_int('max_depth', 2, 6),
+                    clf__learning_rate=trial.suggest_float('learning_rate', 0.02, 0.2, log=True),
+                    clf__subsample=trial.suggest_float('subsample', 0.7, 1.0))
+    if model_name == 'lightgbm':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 50, 250),
+                    clf__max_depth=trial.suggest_int('max_depth', 2, 8),
+                    clf__learning_rate=trial.suggest_float('learning_rate', 0.02, 0.2, log=True),
+                    clf__num_leaves=trial.suggest_int('num_leaves', 7, 31))
+    if model_name == 'randomforest':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 100, 350),
+                    clf__max_depth=trial.suggest_int('max_depth', 3, 12),
+                    clf__min_samples_leaf=trial.suggest_int('min_samples_leaf', 1, 5))
+    return dict(clf__C=trial.suggest_float('C', 1e-3, 10.0, log=True),
+                clf__penalty=trial.suggest_categorical('penalty', ['l1', 'l2']))
+
+
+TRIALS = {name: (10 if name in ('CNV', 'Methylation inference') else 20) for name in FILES}
+
+def tune_templates(x, y, tr, audit):
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    cv=StratifiedKFold(n_splits=5,shuffle=True,random_state=SEED)
+    sel={'selector__fdr_alpha':.05,'selector__fallback_n':40,
+         'selector__max_features':0,'selector__do_l1':False}
+    templates={}; comparisons=[]
+    for name in FILES:
+        xt=x[name].iloc[tr]; yy=y[tr]; best=None
+        safe=name.replace(' ','_')
+        for model_name in ['logistic','randomforest','xgboost','lightgbm']:
+            def objective(trial):
+                model=build_pipeline(model_name,{**sel,**trial_params(trial,model_name)})
+                return float(cross_val_score(model,xt,yy,cv=cv,scoring='roc_auc',n_jobs=1,error_score='raise').mean())
+            study=optuna.create_study(direction='maximize',sampler=optuna.samplers.TPESampler(seed=SEED))
+            study.optimize(objective,n_trials=TRIALS[name])
+            params={**sel,**{'clf__'+k:v for k,v in study.best_params.items()}}
+            study.trials_dataframe().to_csv(audit/f'{safe}_{model_name}_optuna.tsv',sep='\t',index=False)
+            comparisons.append(dict(Modality=name,Model=model_name,Trials=TRIALS[name],Mean_CV_AUC=study.best_value,Parameters=json.dumps(params)))
+            if best is None or study.best_value>best[0]: best=(study.best_value,model_name,params)
+            print(f'{name} {model_name}: {TRIALS[name]} trials, CV AUC={study.best_value:.6f}',flush=True)
+        score,mname,params=best
+        templates[name]=build_pipeline(mname,params)
+        (audit/f'{safe}_best_config.json').write_text(json.dumps(dict(model=mname,cv_auc=score,params=params,trials=TRIALS[name]),indent=2))
+    pd.DataFrame(comparisons).to_csv(audit/'base_model_comparison.tsv',sep='\t',index=False)
+    return templates
+
+def base_scores(templates, x, y, fit, targets, folds=5):
+    # All supervised preprocessing is fitted independently inside each fold.
+    cv=StratifiedKFold(n_splits=folds,shuffle=True,random_state=SEED)
+    oof=np.empty((len(fit),len(FILES)))
+    scores=[np.empty((len(idx),len(FILES))) for idx in targets]
+    fitted={}
+    for j,name in enumerate(FILES):
+        a=x[name]
+        est=clone(templates[name])
+        oof[:,j]=cross_val_predict(est,a.iloc[fit],y[fit],cv=cv,
+                                  method='predict_proba',n_jobs=1)[:,1]
+        est.fit(a.iloc[fit],y[fit])
+        for idx,z in zip(targets,scores):
+            z[:,j]=est.predict_proba(a.iloc[idx])[:,1]
+        fitted[name]=est
+    for z in [oof,*scores]:
+        if not np.isfinite(z).all() or ((z<0)|(z>1)).any():
+            raise ValueError('Invalid base scores')
+    return oof,scores,fitted
+
+
+def panel(out,filename,title,curves,comparison=False):
+    fig,ax=plt.subplots(figsize=(8.5,8.5),facecolor='white')
+    fig.subplots_adjust(left=.135,right=.975,bottom=.115,top=.900)
+    ax.set(xlim=(0,1),ylim=(0,1),xlabel='False Positive Rate',ylabel='True Positive Rate')
+    ax.set_title(title,pad=15,weight='normal',fontsize=19)
+    ax.set_aspect('equal',adjustable='box')
+    ax.set_xticks(np.linspace(0,1,6)); ax.set_yticks(np.linspace(0,1,6))
+    ax.plot([0,1],[0,1],'--',color='#858585',lw=1.4,zorder=1)
+    for name,color,d in curves:
+        f,t,_=roc_curve(d.Label,d.Probability,drop_intermediate=False)
+        a,lo,hi=[float(d[c].iloc[0]) for c in ['AUC','CI_low','CI_high']]
+        label=f'{name} AUC={a:.3f}, 95% CI {lo:.3f}-{hi:.3f}'
+        ax.step(f,t,where='post',color=color,lw=3.2 if name=='Stacked' else 2.8,
+                label=label,zorder=4 if name=='Stacked' else 3)
+    ax.legend(loc='lower right',bbox_to_anchor=(.995,.018),frameon=False,
+              fontsize=8.8 if comparison else 10.2,handlelength=2.6,labelspacing=.72,borderaxespad=0)
+    fig.savefig(out/f'{filename}.pdf',metadata={'Title':title})
+    fig.savefig(out/f'{filename}.png',dpi=600)
+    plt.close(fig)
+
+PREFIX = 'Stacking_Optimize_ROC'
+STRATEGIES = ('Random_Forest','LR_C0.1','LR_C1.0','Mean_Probability')
+def candidates():
+    names=list(FILES)
+    subsets={'All8':names}
+    subsets.update({'No_'+n.replace(' ','_'):[m for m in names if m!=n] for n in names})
+    return [(f'{k}__{strategy}',k,strategy,mods,[names.index(m) for m in mods])
+            for k,mods in subsets.items() for strategy in STRATEGIES]
+
+def fit_meta(strategy,z,y):
+    if strategy=='Mean_Probability': return None
+    if strategy=='Random_Forest':
+        m=RandomForestClassifier(n_estimators=250,max_depth=5,min_samples_split=5,
+             min_samples_leaf=3,max_features='sqrt',class_weight='balanced',random_state=SEED,n_jobs=1)
+    else:
+        m=LogisticRegression(C={'LR_C0.1':0.1,'LR_C1.0':1.0}[strategy],
+              solver='liblinear',penalty='l2',class_weight='balanced',random_state=SEED,max_iter=2000)
+    return m.fit(z,y)
+
+def predict_meta(model,z):
+    p=z.mean(axis=1) if model is None else model.predict_proba(z)[:,1]
+    if not np.isfinite(p).all() or ((p<0)|(p>1)).any(): raise ValueError('Invalid meta probability')
+    return p
+
+def bootstrap_weights(y,n=2000):
+    # Same stratified resampling and RNG sequence as earlier ci().
+    rng=np.random.default_rng(SEED)
+    a=np.flatnonzero(y==0); b=np.flatnonzero(y==1)
+    wa=np.empty((n,len(a))); wb=np.empty((n,len(b)))
+    for i in range(n):
+        wa[i]=np.bincount(rng.choice(len(a),len(a),replace=True),minlength=len(a))
+        wb[i]=np.bincount(rng.choice(len(b),len(b),replace=True),minlength=len(b))
+    return a,b,wa,wb
+
+def fast_ci(p,weights):
+    a,b,wa,wb=weights
+    diff=p[b,None]-p[None,a]
+    wins=(diff>0).astype(float)+0.5*(diff==0)
+    vals=((wb@wins)*wa).sum(axis=1)/(len(a)*len(b))
+    return np.quantile(vals,[.025,.975])
+
+def main():
+    ap=argparse.ArgumentParser(description='36 CRC stacking candidates (8 modalities); fixed split seed 1452946473')
+    ap.add_argument('--input',type=Path,default=BASE/'Input')
+    ap.add_argument('--manifest',type=Path,default=BASE/'Input'/'manifest_split_1452946473.tsv')
+    ap.add_argument('--output',type=Path,default=BASE/'result'/'Test1218')
+    ap.add_argument('--check-only',action='store_true')
+    ap.add_argument('--split-seed',type=int,default=1452946473,
+                    help='Internal Train/Validation partition seed used to generate the supplied manifest')
+    args=ap.parse_args()
+    out=args.output; out.mkdir(parents=True,exist_ok=True)
+    meta=manifest(args.manifest, expected_seed=args.split_seed)
+    audit=out/(PREFIX+'_QC'); audit.mkdir(exist_ok=True)
+    x=load_all(args.input,meta,audit)
+    fonts()
+    specs=candidates()
+    assert len(specs)==36 and len({s[0] for s in specs})==36
+    print('QC passed:',{k:v.shape for k,v in x.items()},'Candidates:',len(specs),
+          'SPLIT_SEED:',args.split_seed,'SEED:',SEED,'OUTER_SEED:',OUTER_SEED,flush=True)
+    if args.check_only: return
+    y=meta.Label.to_numpy(dtype=int)
+    ids={k:np.flatnonzero(meta.Split.eq(k).to_numpy()) for k in SPLITS}
+    tr,va,te=[ids[k] for k in SPLITS]
+    templates=tune_templates(x,y,tr,audit)
+    outer=StratifiedKFold(n_splits=5,shuffle=True,random_state=OUTER_SEED)
+    train={s[0]:np.full(len(tr),np.nan) for s in specs}
+    fold_id=np.zeros(len(tr),dtype=int)
+    outer_base=np.full((len(tr),len(FILES)),np.nan)
+    for fold,(a,b) in enumerate(outer.split(tr,y[tr]),1):
+        print(f'Outer fold {fold}/5: fitting eight base models',flush=True)
+        z,(zt,),_=base_scores(templates,x,y,tr[a],[tr[b]])
+        for name,subset,strategy,mods,cols in specs:
+            m=fit_meta(strategy,z[:,cols],y[tr[a]])
+            train[name][b]=predict_meta(m,zt[:,cols])
+        outer_base[b]=zt; fold_id[b]=fold
+        print(f'Outer fold {fold}/5 complete: 36 candidates',flush=True)
+    if not fold_id.all() or not np.isfinite(outer_base).all() or any(not np.isfinite(p).all() for p in train.values()):
+        raise ValueError('Incomplete outer OOF')
+    aucs={name:roc_auc_score(y[tr],p) for name,p in train.items()}
+    # Rank using only training data; deterministic tie break follows ovarian code.
+    ranked=sorted(specs,key=lambda s:(-aucs[s[0]],len(s[3]),s[0]))
+    winner=ranked[0][0]
+    ranks={s[0]:i for i,s in enumerate(ranked,1)}
+    print(f'Locked winner (training only): {winner}, AUC={aucs[winner]:.6f}',flush=True)
+    (out/(PREFIX+'_selection.json')).write_text(json.dumps({
+        'winner':winner,'criterion':'max pooled training outer OOF AUC; ties fewer modalities then name',
+        'training_auc':aucs[winner],'locked_before_validation_test_scoring':True},indent=2))
+    print('Full training refit of eight base models',flush=True)
+    z,(zv,ze),fitted=base_scores(templates,x,y,tr,[va,te])
+    weights={k:bootstrap_weights(y[idx]) for k,idx in ids.items()}
+    pred=[]; summaries=[]; coords=[]; models={}
+    for name,subset,strategy,mods,cols in ranked:
+        m=fit_meta(strategy,z[:,cols],y[tr]); models[name]=m
+        probs={'Train':train[name],'Validation':predict_meta(m,zv[:,cols]),'Test':predict_meta(m,ze[:,cols])}
+        for k,idx in ids.items():
+            yy=y[idx]; p=probs[k]; auc=roc_auc_score(yy,p); lo,hi=fast_ci(p,weights[k])
+            row=dict(Candidate=name,Subset=subset,Strategy=strategy,Modalities=';'.join(mods),
+                     N_modalities=len(mods),Train_rank=ranks[name],Selected=name==winner,
+                     Split=k,N=len(idx),AUC=auc,CI_low=lo,CI_high=hi)
+            summaries.append(row)
+            pred.append(meta.iloc[idx].reset_index().assign(Candidate=name,Subset=subset,Strategy=strategy,
+                       Modality='Stacked',Model=strategy,Probability=p,AUC=auc,CI_low=lo,CI_high=hi))
+            if name==winner:
+                f,t,th=roc_curve(yy,p,drop_intermediate=False)
+                coords.append(pd.DataFrame(dict(Split=k,FPR=f,TPR=t,Threshold=th)))
+        print(f'Candidate {ranks[name]}/36 finished: {name}',flush=True)
+    summary=pd.DataFrame(summaries)
+    predictions=pd.concat(pred,ignore_index=True)
+    summary.to_csv(out/(PREFIX+'_AUC_summary.tsv'),sep='\t',index=False)
+    predictions.to_csv(out/(PREFIX+'_all_predictions.tsv'),sep='\t',index=False)
+    leaderboard=summary.pivot(index='Candidate',columns='Split',values='AUC').reset_index()
+    info=summary[summary.Split=='Train'][['Candidate','Subset','Strategy','Modalities','N_modalities','Train_rank','Selected']]
+    leaderboard=info.merge(leaderboard,on='Candidate').sort_values('Train_rank')
+    leaderboard.to_csv(out/(PREFIX+'_leaderboard_train_only.tsv'),sep='\t',index=False)
+    p=predictions[predictions.Candidate==winner].copy()
+    p.to_csv(out/(PREFIX+'_predictions.tsv'),sep='\t',index=False)
+    pd.concat(coords).to_csv(out/(PREFIX+'_coordinates.tsv'),sep='\t',index=False)
+    for k in SPLITS:
+        row=summary[(summary.Candidate==winner)&(summary.Split==k)].iloc[0]
+        print(f'{k}: AUC={row.AUC:.3f}, 95% CI {row.CI_low:.3f}-{row.CI_high:.3f}',flush=True)
+    scores=[pd.concat([meta.iloc[ids[k]].reset_index(),pd.DataFrame(v,columns=list(FILES))],axis=1)
+            for k,v in zip(SPLITS,[z,zv,ze])]
+    pd.concat(scores).to_csv(out/(PREFIX+'_meta_input.tsv'),sep='\t',index=False)
+    pd.concat([meta.iloc[tr].reset_index().assign(Outer_fold=fold_id),
+               pd.DataFrame(outer_base,columns=list(FILES))],axis=1).to_csv(out/(PREFIX+'_outer_OOF_base_scores.tsv'),sep='\t',index=False)
+    _,subset,strategy,mods,cols=ranked[0]
+    m=models[winner]
+    joblib.dump(dict(base_models={k:fitted[k] for k in mods},meta_model=m,meta_strategy=strategy,
+                 modalities=mods,feature_names={k:list(x[k].columns) for k in mods}),
+                 out/(PREFIX+'_final_model.joblib'))
+    if m is None:
+        effects=pd.DataFrame({'Modality':mods,'Equal_weight':1/len(mods)})
+    elif hasattr(m,'coef_'):
+        effects=pd.DataFrame({'Modality':mods,'Coefficient':m.coef_[0]})
+    else:
+        effects=pd.DataFrame({'Modality':mods,'Feature_importance':m.feature_importances_})
+    effects.to_csv(out/(PREFIX+'_meta_effects.tsv'),sep='\t',index=False)
+    (out/(PREFIX+'_method.json')).write_text(json.dumps(dict(
+        split_seed=args.split_seed,seed=SEED,outer_seed=OUTER_SEED,outer_folds=5,inner_folds=5,bootstrap=2000,
+        candidates=36,winner=winner,modalities=mods,strategy=strategy,optuna_trials=TRIALS,
+        caveat='Base settings selected in this run on full training cohort; winner selected by maximum outer OOF AUC across 36 candidates, so selected training AUC and CI are not unbiased selection-adjusted estimates. Validation and external data were not used for this run selection, but were viewed in earlier work. Eight single-modality curves use newly generated five-fold Step1 OOF, not the same outer splits. Bootstrap conditions on predicted scores.'),indent=2))
+    base_rows=[]
+    for j,name in enumerate(FILES):
+        est=fitted[name]
+        safe=name.replace(' ','_')
+        selector=est.named_steps['selector']
+        pd.DataFrame({'Feature':x[name].columns[selector.selected_features_idx_]}).to_csv(audit/f'{safe}_selected_features.tsv',sep='\t',index=False)
+        for k,idx,values in zip(SPLITS,[tr,va,te],[z,zv,ze]):
+            prob=values[:,j]; auc=roc_auc_score(y[idx],prob); lo,hi=fast_ci(prob,weights[k])
+            base_rows.append(meta.iloc[idx].reset_index().assign(Modality=name,Probability=prob,AUC=auc,CI_low=lo,CI_high=hi))
+    base_predictions=pd.concat(base_rows,ignore_index=True)
+    base_predictions.to_csv(audit/'base_predictions.tsv',sep='\t',index=False)
+    curves=[(n,c,base_predictions[(base_predictions.Modality==n)&(base_predictions.Split=='Train')]) for n,c in zip(FILES,COLORS)]
+    curves.append(('Stacked','#202020',p[p.Split=='Train']))
+    panel(out,'01_Eight_features_Stacked_Optimize_ROC','ROC Curves (Training)',curves,True)
+    panel(out,'02_Stacking_Optimize_ROC_Curves','Stacking ROC Curves',[(k,COHORT_COLORS[k],p[p.Split==k]) for k in SPLITS])
+    print('COMPLETE',flush=True)
+
+if __name__=='__main__':
+    main()
+ import argparse
+import csv
+import warnings
+import json
+import logging
+import re
+from pathlib import Path
+
+import joblib
+import optuna
+import numpy as np
+import pandas as pd
+from scipy.stats import ttest_ind
+from scipy.stats import false_discovery_control
+from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+
+
+SEED=486
+OUTER_SEED=487
+def differential_table(X, y, names, alpha=0.05):
+    """Welch test on observed values; no imputation, BH over testable features."""
+    x = np.asarray(X, dtype=float)
+    y = np.asarray(y, dtype=int)
+    a, b = x[y == 1], x[y == 0]
+    n1, n0 = np.isfinite(a).sum(axis=0), np.isfinite(b).sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        m1, m0 = np.nanmean(a, axis=0), np.nanmean(b, axis=0)
+        t, p = ttest_ind(a, b, axis=0, equal_var=False, nan_policy='omit')
+    p = np.asarray(p, dtype=float)
+    valid = (n1 >= 2) & (n0 >= 2) & np.isfinite(p)
+    p[~valid] = np.nan
+    q = np.full(len(names), np.nan)
+    if valid.any():
+        q[valid] = false_discovery_control(p[valid], method='bh')
+    delta = m1 - m0
+    return pd.DataFrame(dict(Feature=names, Tumor_N=n1, Normal_N=n0,
+                             Tumor_mean=m1, Normal_mean=m0, Delta=delta,
+                             t_statistic=np.where(valid,t,np.nan), P_value=p, FDR=q,
+                             Significant=(q < alpha), Direction=np.where(delta>0,'Up',np.where(delta<0,'Down',np.where(delta==0,'Unchanged','NA')))))
+
+
+class WelchBHSelector(BaseEstimator, TransformerMixin):
+    """Supervised BH + optional L1 reduction; fit only on CV-training fold."""
+    def __init__(self, fdr_alpha=0.05, fallback_n=40, max_features=120, do_l1=True):
+        self.fdr_alpha = fdr_alpha
+        self.fallback_n = fallback_n
+        self.max_features = max_features
+        self.do_l1 = do_l1
+
+    def fit(self, X, y):
+        x = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=int)
+        if x.ndim != 2 or x.shape[1] == 0:
+            raise ValueError('No feature columns supplied')
+        tab = differential_table(x, y, list(range(x.shape[1])), self.fdr_alpha)
+        p = tab.P_value.fillna(1.0).to_numpy()
+        chosen = np.flatnonzero(tab.Significant.to_numpy())
+        self.n_significant_ = len(chosen)
+        self.used_fallback_ = len(chosen) == 0
+        if self.used_fallback_:
+            # Preserve original top-p fallback, but exclude entirely missing/constant columns.
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', RuntimeWarning)
+                usable = np.flatnonzero(np.isfinite(np.nanstd(x, axis=0)) & (np.nanstd(x, axis=0)>0))
+            if not len(usable):
+                raise ValueError('No variable observed feature in this training fold')
+            chosen = usable[np.argsort(p[usable], kind='stable')[:self.fallback_n]]
+        chosen = chosen[np.argsort(p[chosen], kind='stable')]
+        if self.max_features > 0:
+            chosen = chosen[:self.max_features]
+        if self.do_l1 and chosen.size > 1:
+            filled = SimpleImputer(strategy='median', keep_empty_features=True).fit_transform(x[:, chosen])
+            scaled = StandardScaler().fit_transform(filled)
+            model = LogisticRegression(C=0.5, penalty='l1', solver='liblinear', class_weight='balanced',
+                                       random_state=SEED, max_iter=1000)
+            model.fit(scaled, y)
+            idx = np.flatnonzero(model.coef_[0])
+            if len(idx) > 0:
+                chosen = chosen[idx]
+        self.selected_features_idx_ = np.asarray(chosen, dtype=int)
+        return self
+
+    def transform(self, X):
+        return np.asarray(X)[:, self.selected_features_idx_]
+
+
+def build_pipeline(model_name, params=None):
+    if model_name == 'xgboost':
+        clf = XGBClassifier(random_state=SEED, n_jobs=1, eval_metric='logloss', verbosity=0)
+    elif model_name == 'lightgbm':
+        clf = LGBMClassifier(random_state=SEED, n_jobs=1, verbose=-1, class_weight='balanced')
+    elif model_name == 'randomforest':
+        clf = RandomForestClassifier(random_state=SEED, n_jobs=1, class_weight='balanced')
+    elif model_name == 'logistic':
+        clf = LogisticRegression(random_state=SEED, class_weight='balanced', solver='liblinear', max_iter=1500)
+    else:
+        raise ValueError(model_name)
+    pipe = Pipeline([
+        ('selector', WelchBHSelector()),
+        ('imputer', SimpleImputer(strategy='median', keep_empty_features=True)),
+        ('scaler', StandardScaler()),
+        ('clf', clf)
+    ])
+    if params:
+        pipe.set_params(**params)
+    return pipe
+
+
+import os
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+
+ROOT=Path('/public/home/wukangrui/colon_cancer_data')
+BASE=ROOT/'ROC'
+FILES={
+ 'CNV': [('（CNV）CNV_Characteristics_per_region1.csv','Sample',2354)],
+ 'Fragmentation': [('（Fragmentation）df_ratio_per_5mb.csv','id',496)],
+ 'Griffin': [('（Griffin）amplitude.csv','Unnamed: 0',270),('（Griffin）central_coverage.csv','Unnamed: 0',270),('（Griffin）mean_coverage.csv','Unnamed: 0',270)],
+ 'Motif': [('（Motif）Dat_GT__sample.csv','WhichSample',64)],
+ 'SBS': [('（SBS）COSMIC_v3.6_SBS_contribution_counts_samples_x_signatures.tsv','Sample',101)],
+ 'Methylation inference': [('（Methylation inference）cfDNA_global_motif_features_CRC.xlsx','Sample_ID',21)]
+}
+COLORS=['#377EB8','#E69F00','#009E73','#CC79A7','#D55E00','#756BB1']
+COHORT_COLORS={'Train':'#2CA25F','Validation':'#2B8CBE','Test':'#F2B900'}
+SPLITS=['Train','Validation','Test']
+EXPECTED={'Train':(112,125),'Validation':(48,53),'Test':(40,45)}
+
+def canon(s):
+    v=re.sub(r'\.bam$','',str(s).strip(),flags=re.I).lower().replace(' ','')
+    return '21t_plus' if v in ('21+t','21t_plus') else v
+
+def group(s):
+    v=str(s).strip().lower()
+    if v in ('normal','control','healthy','n','0'): return 0
+    if v in ('tumor','tumour','cancer','crc','t','1'): return 1
+    raise ValueError(f'Unknown disease group: {s!r}')
+
+def split(s):
+    v=re.sub(r'[^a-z0-9]','',str(s).lower())
+    if v in ('train','training','internaltrain','internaltrainsamples'): return 'Train'
+    if v in ('validation','val','internalval','internaltest','internaltestsamples','internalvalidation','test'): return 'Validation'
+    if v in ('external','externalsamples','externaltest','externalvalidation','ex','independenttest'): return 'Test'
+    raise ValueError(f'Unknown cohort: {s!r}')
+
+def col(d, aliases):
+    lookup={re.sub(r'[^a-z0-9]','',str(c).lower()):c for c in d}
+    for a in aliases:
+        if a in lookup: return lookup[a]
+    raise ValueError(f'Expected one of {aliases}; actual columns {list(d.columns)}')
+
+def manifest(path):
+    d=pd.read_csv(path,sep='\t',dtype=str)
+    sid=col(d,['sampleid','sample','whichsample','id','bam','bamfile','samplename'])
+    gc=col(d,['group','whichgroup','label','type','status','class','disease','sampletype'])
+    # Prefer cohort over split because historical test means internal validation.
+    sc=col(d,['cohort','dataset','split','set','partition'])
+    if d[[sid,gc,sc]].isna().any().any(): raise ValueError('Missing manifest metadata')
+    raw=d[sc].str.strip().str.lower()
+    if {'train','validation','test'}.issubset(set(raw)):
+        ss=raw.map({'train':'Train','validation':'Validation','test':'Test'})
+    else: ss=d[sc].map(split)
+    m=pd.DataFrame({'Sample_ID':d[sid].map(canon),'Label':d[gc].map(group),'Split':ss})
+    if m.Sample_ID.duplicated().any() or len(m)!=423: raise ValueError('Expected 423 unique manifest IDs')
+    for k,(n,t) in EXPECTED.items():
+        a=m[m.Split==k].Label.value_counts()
+        if (a.get(0,0),a.get(1,0))!=(n,t): raise ValueError(f'{k}: unexpected cohort counts {a.to_dict()}')
+    m['Original_Sample_ID']=d[sid].astype(str).str.strip()
+    return m.set_index('Sample_ID')
+
+def read_matrix(path,sid,n,meta):
+    if path.suffix=='.xlsx': d=pd.read_excel(path)
+    else: d=pd.read_csv(path,sep='\t' if path.suffix=='.tsv' else ',',low_memory=False)
+    if d[sid].isna().any(): raise ValueError(f'{path}: missing sample IDs')
+    ids=d.pop(sid).map(canon)
+    if ids.duplicated().any(): raise ValueError(f'{path}: duplicate sample ID')
+    d.index=ids
+    if set(d.index)!=set(meta.index): raise ValueError(f'{path}: missing={sorted(set(meta.index)-set(d.index))[:10]}, extra={sorted(set(d.index)-set(meta.index))[:10]}')
+    d=d.loc[meta.index]
+    if 'WhichGroup' in d:
+        if not np.array_equal(d.pop('WhichGroup').map(group),meta.Label): raise ValueError(f'{path}: inconsistent disease labels')
+    if d.shape[1]!=n: raise ValueError(f'{path}: expected {n} features, found {d.shape[1]}')
+    d=d.apply(pd.to_numeric,errors='raise').replace([np.inf,-np.inf],np.nan)
+    return d
+
+def load_all(inp,meta,out):
+    matrices={}; audit=[]
+    for name, files in FILES.items():
+        parts=[]
+        for f,sid,n in files:
+            x=read_matrix(inp/f,sid,n,meta)
+            audit.append(dict(Modality=name,File=f,Samples=len(x),Features=x.shape[1],Missing=int(x.isna().sum().sum()),Constant=int((x.nunique()<=1).sum())))
+            if name=='Griffin': x=x.add_prefix(Path(f).stem.split('）')[-1]+'__')
+            parts.append(x)
+        matrices[name]=pd.concat(parts,axis=1)
+    pd.DataFrame(audit).to_csv(out/'feature_input_audit.tsv',sep='\t',index=False)
+    return matrices
+
+def ci(y,p,n=2000):
+    rng=np.random.default_rng(SEED)
+    a=np.flatnonzero(y==0); b=np.flatnonzero(y==1)
+    vals=[]
+    for _ in range(n):
+        i=np.r_[rng.choice(a,len(a),replace=True),rng.choice(b,len(b),replace=True)]
+        vals.append(roc_auc_score(y[i],p[i]))
+    return np.quantile(vals,[.025,.975])
+
+def fonts():
+    folder=Path('/public/home/wukangrui/miniconda3/envs/sbs96/fonts')
+    for f,weight,style in [('arial.ttf','normal','normal'),('arialbd.ttf','bold','normal'),('ariali.ttf','normal','italic'),('arialbi.ttf','bold','italic')]:
+        p=folder/f
+        if not p.is_file(): raise FileNotFoundError(p)
+        font_manager.fontManager.addfont(str(p))
+        resolved=font_manager.findfont(font_manager.FontProperties(family='Arial',weight=weight,style=style),fallback_to_default=False)
+        if Path(resolved).resolve()!=p.resolve(): raise RuntimeError(f'Arial verification failed: {resolved} != {p}')
+    plt.rcParams.update({'font.family':'Arial','pdf.fonttype':42,'ps.fonttype':42,'font.size':12,'axes.labelsize':14,'axes.titlesize':15,'legend.fontsize':10,'axes.linewidth':1.1})
+
+def trial_params(trial, model_name):
+    if model_name == 'xgboost':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 50, 250),
+                    clf__max_depth=trial.suggest_int('max_depth', 2, 6),
+                    clf__learning_rate=trial.suggest_float('learning_rate', 0.02, 0.2, log=True),
+                    clf__subsample=trial.suggest_float('subsample', 0.7, 1.0))
+    if model_name == 'lightgbm':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 50, 250),
+                    clf__max_depth=trial.suggest_int('max_depth', 2, 8),
+                    clf__learning_rate=trial.suggest_float('learning_rate', 0.02, 0.2, log=True),
+                    clf__num_leaves=trial.suggest_int('num_leaves', 7, 31))
+    if model_name == 'randomforest':
+        return dict(clf__n_estimators=trial.suggest_int('n_estimators', 100, 350),
+                    clf__max_depth=trial.suggest_int('max_depth', 3, 12),
+                    clf__min_samples_leaf=trial.suggest_int('min_samples_leaf', 1, 5))
+    return dict(clf__C=trial.suggest_float('C', 1e-3, 10.0, log=True),
+                clf__penalty=trial.suggest_categorical('penalty', ['l1', 'l2']))
+
+
+TRIALS = {name: (10 if name in ('CNV', 'Methylation inference') else 20) for name in FILES}
+
+def tune_templates(x, y, tr, audit):
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    cv=StratifiedKFold(n_splits=5,shuffle=True,random_state=SEED)
+    sel={'selector__fdr_alpha':.05,'selector__fallback_n':40,
+         'selector__max_features':0,'selector__do_l1':False}
+    templates={}; comparisons=[]
+    for name in FILES:
+        xt=x[name].iloc[tr]; yy=y[tr]; best=None
+        safe=name.replace(' ','_')
+        for model_name in ['logistic','randomforest','xgboost','lightgbm']:
+            def objective(trial):
+                model=build_pipeline(model_name,{**sel,**trial_params(trial,model_name)})
+                return float(cross_val_score(model,xt,yy,cv=cv,scoring='roc_auc',n_jobs=1,error_score='raise').mean())
+            study=optuna.create_study(direction='maximize',sampler=optuna.samplers.TPESampler(seed=SEED))
+            study.optimize(objective,n_trials=TRIALS[name])
+            params={**sel,**{'clf__'+k:v for k,v in study.best_params.items()}}
+            study.trials_dataframe().to_csv(audit/f'{safe}_{model_name}_optuna.tsv',sep='\t',index=False)
+            comparisons.append(dict(Modality=name,Model=model_name,Trials=TRIALS[name],Mean_CV_AUC=study.best_value,Parameters=json.dumps(params)))
+            if best is None or study.best_value>best[0]: best=(study.best_value,model_name,params)
+            print(f'{name} {model_name}: {TRIALS[name]} trials, CV AUC={study.best_value:.6f}',flush=True)
+        score,mname,params=best
+        templates[name]=build_pipeline(mname,params)
+        (audit/f'{safe}_best_config.json').write_text(json.dumps(dict(model=mname,cv_auc=score,params=params,trials=TRIALS[name]),indent=2))
+    pd.DataFrame(comparisons).to_csv(audit/'base_model_comparison.tsv',sep='\t',index=False)
+    return templates
+
+def base_scores(templates, x, y, fit, targets, folds=5):
+    # All supervised preprocessing is fitted independently inside each fold.
+    cv=StratifiedKFold(n_splits=folds,shuffle=True,random_state=SEED)
+    oof=np.empty((len(fit),len(FILES)))
+    scores=[np.empty((len(idx),len(FILES))) for idx in targets]
+    fitted={}
+    for j,name in enumerate(FILES):
+        a=x[name]
+        est=clone(templates[name])
+        oof[:,j]=cross_val_predict(est,a.iloc[fit],y[fit],cv=cv,
+                                  method='predict_proba',n_jobs=1)[:,1]
+        est.fit(a.iloc[fit],y[fit])
+        for idx,z in zip(targets,scores):
+            z[:,j]=est.predict_proba(a.iloc[idx])[:,1]
+        fitted[name]=est
+    for z in [oof,*scores]:
+        if not np.isfinite(z).all() or ((z<0)|(z>1)).any():
+            raise ValueError('Invalid base scores')
+    return oof,scores,fitted
+
+
+def panel(out,filename,title,curves,comparison=False,auc_label=None):
+    fig,ax=plt.subplots(figsize=(8.5,8.5),facecolor='white')
+    fig.subplots_adjust(left=.135,right=.975,bottom=.115,top=.900)
+    ax.set(xlim=(0,1),ylim=(0,1),xlabel='False Positive Rate',ylabel='True Positive Rate')
+    ax.set_title(title,pad=15,weight='normal',fontsize=19)
+    ax.set_aspect('equal',adjustable='box')
+    ax.set_xticks(np.linspace(0,1,6)); ax.set_yticks(np.linspace(0,1,6))
+    ax.plot([0,1],[0,1],'--',color='#858585',lw=1.4,zorder=1)
+    for name,color,d in curves:
+        f,t,_=roc_curve(d.Label,d.Probability,drop_intermediate=False)
+        a,lo,hi=[float(d[c].iloc[0]) for c in ['AUC','CI_low','CI_high']]
+        label=(f'{auc_label}AUC={a:.3f}, 95% CI {lo:.3f}-{hi:.3f}'
+               if auc_label is not None
+               else f'{name} AUC={a:.3f}, 95% CI {lo:.3f}-{hi:.3f}')
+        ax.step(f,t,where='post',color=color,lw=3.2 if name=='Stacked' else 2.8,
+                label=label,zorder=4 if name=='Stacked' else 3)
+    ax.legend(loc='lower right',bbox_to_anchor=(.995,.018),frameon=False,
+              fontsize=8.8 if comparison else 10.2,handlelength=2.6,labelspacing=.72,borderaxespad=0)
+    fig.savefig(out/f'{filename}.pdf',metadata={'Title':title})
+    fig.savefig(out/f'{filename}.png',dpi=600)
+    plt.close(fig)
+
+PREFIX = 'Stacking_Optimize_ROC'
+STRATEGIES = ('Random_Forest','LR_C0.1','LR_C1.0','Mean_Probability')
+def candidates():
+    names=list(FILES)
+    subsets={'All6':names}
+    subsets.update({'No_'+n.replace(' ','_'):[m for m in names if m!=n] for n in names})
+    return [(f'{k}__{strategy}',k,strategy,mods,[names.index(m) for m in mods])
+            for k,mods in subsets.items() for strategy in STRATEGIES]
+
+def fit_meta(strategy,z,y):
+    if strategy=='Mean_Probability': return None
+    if strategy=='Random_Forest':
+        m=RandomForestClassifier(n_estimators=250,max_depth=5,min_samples_split=5,
+             min_samples_leaf=3,max_features='sqrt',class_weight='balanced',random_state=SEED,n_jobs=1)
+    else:
+        m=LogisticRegression(C={'LR_C0.1':0.1,'LR_C1.0':1.0}[strategy],
+              solver='liblinear',penalty='l2',class_weight='balanced',random_state=SEED,max_iter=2000)
+    return m.fit(z,y)
+
+def predict_meta(model,z):
+    p=z.mean(axis=1) if model is None else model.predict_proba(z)[:,1]
+    if not np.isfinite(p).all() or ((p<0)|(p>1)).any(): raise ValueError('Invalid meta probability')
+    return p
+
+def bootstrap_weights(y,n=2000):
+    # Same stratified resampling and RNG sequence as earlier ci().
+    rng=np.random.default_rng(SEED)
+    a=np.flatnonzero(y==0); b=np.flatnonzero(y==1)
+    wa=np.empty((n,len(a))); wb=np.empty((n,len(b)))
+    for i in range(n):
+        wa[i]=np.bincount(rng.choice(len(a),len(a),replace=True),minlength=len(a))
+        wb[i]=np.bincount(rng.choice(len(b),len(b),replace=True),minlength=len(b))
+    return a,b,wa,wb
+
+def fast_ci(p,weights):
+    a,b,wa,wb=weights
+    diff=p[b,None]-p[None,a]
+    wins=(diff>0).astype(float)+0.5*(diff==0)
+    vals=((wb@wins)*wa).sum(axis=1)/(len(a)*len(b))
+    return np.quantile(vals,[.025,.975])
+
+
+def load_clinical(path, meta):
+    """Load and validate clinical annotations for Figure 6A-G."""
+    d = pd.read_excel(path, sheet_name='WGS423', dtype={'Sample': str})
+    required = ['Sample', 'Patient Type', 'Stage', 'Site of Primary Tumor']
+    missing = [c for c in required if c not in d.columns]
+    if missing:
+        raise ValueError(f'Clinical workbook missing columns: {missing}')
+    d = d[required].copy()
+    d['Sample_ID'] = d['Sample'].map(canon)
+    if d['Sample_ID'].duplicated().any():
+        raise ValueError('Clinical workbook contains duplicated sample IDs')
+    d = d.set_index('Sample_ID')
+    if set(d.index) != set(meta.index):
+        raise ValueError(
+            f'Clinical sample mismatch: missing={sorted(set(meta.index)-set(d.index))[:10]}, '
+            f'extra={sorted(set(d.index)-set(meta.index))[:10]}'
+        )
+    d = d.loc[meta.index].copy()
+    patient = d['Patient Type'].astype(str).str.strip().str.lower()
+    d['Clinical_Group'] = np.where(patient.eq('healthy'), 'Healthy',
+                            np.where(patient.eq('colorectal cancer'), 'CRC', 'Unknown'))
+    if (d['Clinical_Group'] == 'Unknown').any():
+        bad = d.loc[d['Clinical_Group'] == 'Unknown', 'Patient Type'].unique().tolist()
+        raise ValueError(f'Unknown Patient Type values: {bad}')
+    manifest_label = meta['Label'].to_numpy(dtype=int)
+    clinical_label = d['Clinical_Group'].eq('CRC').astype(int).to_numpy()
+    if not np.array_equal(manifest_label, clinical_label):
+        bad = d.loc[manifest_label != clinical_label, ['Sample', 'Patient Type']].head()
+        raise ValueError(f'Clinical patient type disagrees with manifest:\n{bad}')
+    d['Stage_clean'] = d['Stage'].astype(str).str.strip().str.upper()
+    d.loc[d['Stage'].isna(), 'Stage_clean'] = ''
+    # Stage values attached to Healthy records are intentionally ignored.
+    d.loc[d['Clinical_Group'] != 'CRC', 'Stage_clean'] = ''
+    d['Site_clean'] = d['Site of Primary Tumor'].astype(str).str.strip().str.lower()
+    d.loc[d['Site of Primary Tumor'].isna(), 'Site_clean'] = ''
+    d.loc[d['Clinical_Group'] != 'CRC', 'Site_clean'] = ''
+    # The single source label "rectumca" is treated as rectum.
+    d['Site_clean'] = d['Site_clean'].replace({'rectumca': 'rectum'})
+    right_sites = {'ascending colon', 'transverse colon'}
+    left_sites = {'descending colon', 'sigmoid colon', 'rectum'}
+    d['Side'] = np.where(d['Site_clean'].isin(left_sites), 'Left',
+                  np.where(d['Site_clean'].isin(right_sites), 'Right', ''))
+    crc = d['Clinical_Group'].eq('CRC')
+    if (d.loc[crc, 'Side'] == '').any():
+        bad = d.loc[crc & d['Side'].eq(''), ['Sample', 'Site of Primary Tumor']]
+        raise ValueError(f'Unclassified CRC primary tumor sites:\n{bad}')
+    stage_counts = d.loc[crc, 'Stage_clean'].value_counts().to_dict()
+    expected_stage = {'I': 18, 'II': 56, 'III': 118, 'IV': 30}
+    observed = {k: int(stage_counts.get(k, 0)) for k in expected_stage}
+    if observed != expected_stage:
+        raise ValueError(f'CRC stage counts differ from expected clinical table: {observed}')
+    if int((crc & d['Stage_clean'].eq('')).sum()) != 1:
+        raise ValueError('Expected exactly one CRC patient with missing stage')
+    return d
+
+
+def figure6_stage_roc(out, stacked_predictions, clinical):
+    """Pooled stage-vs-healthy ROC using out-of-fold Train and held-out cohort scores."""
+    joined = stacked_predictions.merge(
+        clinical[['Clinical_Group', 'Stage_clean']], left_on='Sample_ID',
+        right_index=True, how='left', validate='many_to_one'
+    )
+    joined = joined[joined['Clinical_Group'].eq('Healthy') |
+                    joined['Stage_clean'].isin(['I', 'II', 'III', 'IV'])].copy()
+    stage_info = [('A', 'I', '1'), ('B', 'II', '2'), ('C', 'III', '3'), ('D', 'IV', '4')]
+    summary = []
+    for panel_letter, stage, stage_number in stage_info:
+        z = joined[(joined['Clinical_Group'] == 'Healthy') |
+                   ((joined['Clinical_Group'] == 'CRC') & (joined['Stage_clean'] == stage))].copy()
+        z['Label'] = (z['Clinical_Group'] == 'CRC').astype(int)
+        yy = z['Label'].to_numpy(dtype=int)
+        pp = z['Probability'].to_numpy(dtype=float)
+        if len(np.unique(yy)) != 2:
+            raise ValueError(f'Figure 6{panel_letter}: both classes are required')
+        auc = roc_auc_score(yy, pp)
+        lo, hi = ci(yy, pp)
+        curve = pd.DataFrame({'Label': yy, 'Probability': pp,
+                              'AUC': auc, 'CI_low': lo, 'CI_high': hi})
+        curve.to_csv(out / f'Figure6{panel_letter}_Stage{stage}_vs_Healthy_predictions.tsv',
+                     sep='\t', index=False)
+        panel(out, f'Figure6{panel_letter}_Stage{stage}_vs_Healthy',
+              f'Stage {stage_number}',
+              [(f'Stage {stage} vs Healthy', '#FF0000', curve)],
+              auc_label='')
+        summary.append(dict(Figure=f'6{panel_letter}', Task=f'Stage {stage} vs Healthy',
+                            N_total=len(z), N_stage=int(yy.sum()),
+                            N_healthy=int((yy == 0).sum()), AUC=auc,
+                            CI_low=lo, CI_high=hi))
+    return summary
+
+
+def load_side_scores(x, clinical, meta, model_dir):
+    """Reuse the sidedness model already trained by 1452946473.py."""
+    model_path = model_dir / 'Figure6_sidedness_model.joblib'
+    train_oof_path = model_dir / 'Figure6E_G_Sidedness_all_predictions.tsv'
+    if not model_path.is_file():
+        raise FileNotFoundError(
+            f'Missing prebuilt sidedness model: {model_path}. '
+            'Run 1452946473.py first; this script does not retrain models.'
+        )
+    if not train_oof_path.is_file():
+        raise FileNotFoundError(
+            f'Missing original OOF predictions: {train_oof_path}. '
+            'Run 1452946473.py first so Train AUC remains OOF-based.'
+        )
+
+    artifact = joblib.load(model_path)
+    if artifact.get('target') != 'Left=1, Right=0':
+        raise ValueError(f'Unexpected model target: {artifact.get("target")}')
+    modalities = artifact.get('modalities', [])
+    base_models = artifact.get('base_models', {})
+    strategy = artifact.get('meta_strategy')
+    meta_model = artifact.get('meta_model')
+    if not modalities or any(m not in x for m in modalities):
+        raise ValueError(f'Model modalities do not match loaded input matrices: {modalities}')
+    if any(m not in base_models for m in modalities):
+        raise ValueError('Saved model is missing one or more modality base models')
+
+    crc_mask = clinical['Clinical_Group'].eq('CRC').to_numpy()
+    side = clinical['Side']
+    side_y = side.map({'Right': 0, 'Left': 1}).fillna(-1).to_numpy(dtype=int)
+    cohort = meta['Split'].to_numpy()
+    split_indices = {
+        k: np.flatnonzero((cohort == k) & crc_mask & (side_y >= 0))
+        for k in SPLITS
+    }
+    for k, idx in split_indices.items():
+        if len(idx) == 0 or len(np.unique(side_y[idx])) != 2:
+            raise ValueError(f'{k}: both Left and Right CRC samples are required')
+    total_crc = int(crc_mask.sum())
+    if total_crc != 223 or sum(len(v) for v in split_indices.values()) != total_crc:
+        raise ValueError('Expected all 223 CRC cases to be assigned to Left or Right')
+
+    # Train is evaluated using the original OOF predictions, never in-sample model scores.
+    oof = pd.read_csv(train_oof_path, sep='\t')
+    required = {'Sample_ID', 'Split', 'Side', 'Label_Left1_Right0', 'Probability_Left'}
+    if not required.issubset(oof.columns):
+        raise ValueError(f'Original prediction file lacks columns: {sorted(required-set(oof.columns))}')
+    oof['Sample_ID'] = oof['Sample_ID'].map(canon)
+    oof = oof[oof['Split'].eq('Train')].copy()
+    train_idx = split_indices['Train']
+    expected_train_ids = set(clinical.index[train_idx])
+    if oof['Sample_ID'].duplicated().any():
+        raise ValueError('Duplicate Train OOF sample IDs')
+    if set(oof['Sample_ID']) != expected_train_ids:
+        raise ValueError(
+            'Train OOF sample IDs do not match current scheme-B Train samples. '
+            'Check that 1452946473.py generated its sidedness model using rectum=Left.'
+        )
+    oof = oof.set_index('Sample_ID').loc[list(clinical.index[train_idx])]
+    if not np.array_equal(oof['Label_Left1_Right0'].to_numpy(dtype=int), side_y[train_idx]):
+        raise ValueError('Saved Train OOF labels do not match current scheme-B labels')
+    probs = {'Train': oof['Probability_Left'].to_numpy(dtype=float)}
+
+    # Apply the saved modality models and saved meta-model to held-out cohorts.
+    for split_name in ('Validation', 'Test'):
+        idx = split_indices[split_name]
+        z = np.column_stack([
+            base_models[name].predict_proba(x[name].iloc[idx])[:, 1]
+            for name in modalities
+        ])
+        if not np.isfinite(z).all():
+            raise ValueError(f'{split_name}: non-finite base-model probabilities')
+        if strategy == 'Mean_Probability':
+            p = z.mean(axis=1)
+        else:
+            if meta_model is None:
+                raise ValueError('Saved meta-model is missing')
+            p = meta_model.predict_proba(z)[:, 1]
+        if not np.isfinite(p).all() or ((p < 0) | (p > 1)).any():
+            raise ValueError(f'{split_name}: invalid final probabilities')
+        probs[split_name] = p
+
+    train_p = probs['Train']
+    if not np.isfinite(train_p).all() or ((train_p < 0) | (train_p > 1)).any():
+        raise ValueError('Invalid Train OOF probabilities')
+    print('Verified sidedness model and Train OOF:', model_dir, flush=True)
+    return split_indices, side_y, probs, modalities, strategy
+
+
+def figure6_sidedness_roc(out, clinical, scores):
+    split_indices, side_y, probs, modalities, strategy = scores
+    summaries = []
+    all_predictions = []
+    figure_map = {'Train': 'E', 'Validation': 'F', 'Test': 'G'}
+    color_map = {'Train': COHORT_COLORS['Train'],
+                 'Validation': COHORT_COLORS['Validation'],
+                 'Test': COHORT_COLORS['Test']}
+    for split_name in SPLITS:
+        idx = split_indices[split_name]
+        yy = side_y[idx]
+        pp = probs[split_name]
+        auc = roc_auc_score(yy, pp)
+        lo, hi = ci(yy, pp)
+        curve = pd.DataFrame({
+            'Label': yy, 'Probability': pp,
+            'AUC': auc, 'CI_low': lo, 'CI_high': hi
+        })
+        letter = figure_map[split_name]
+        curve.to_csv(out / f'Figure6{letter}_Sidedness_{split_name}_predictions.tsv',
+                     sep='\t', index=False)
+        panel(out, f'Figure6{letter}_Sidedness_{split_name}',
+              split_name, [(split_name, color_map[split_name], curve)],
+              auc_label=f'{split_name} ')
+        clinical_part = clinical.iloc[idx]
+        all_predictions.append(pd.DataFrame({
+            'Sample_ID': clinical_part.index,
+            'Split': split_name,
+            'Side': clinical_part['Side'].to_numpy(),
+            'Label_Left1_Right0': yy,
+            'Probability_Left': pp
+        }))
+        summaries.append(dict(
+            Figure=f'6{letter}', Task='Left vs Right CRC',
+            Split=split_name, N_total=len(idx),
+            N_left=int((yy == 1).sum()), N_right=int((yy == 0).sum()),
+            AUC=auc, CI_low=lo, CI_high=hi,
+            Base_modalities=';'.join(modalities), Meta_strategy=strategy
+        ))
+
+    pd.concat(all_predictions, ignore_index=True).to_csv(
+        out / 'Figure6E_G_Sidedness_all_predictions.tsv', sep='\t', index=False)
+    pd.DataFrame(summaries).to_csv(
+        out / 'Figure6E_G_Sidedness_AUC_summary.tsv', sep='\t', index=False)
+    print('Train: original OOF predictions', flush=True)
+    print('Validation/Test: saved base models + saved meta-model', flush=True)
+    return summaries
+
+def main():
+    ap=argparse.ArgumentParser(description='28 CRC stacking candidates; training-only selection')
+    ap.add_argument('--input',type=Path,default=BASE/'Input')
+    ap.add_argument('--manifest',type=Path,default=BASE/'Input'/'manifest_split_1452946473.tsv')
+    ap.add_argument('--output',type=Path,default=BASE/'result'/'ROC2')
+    ap.add_argument('--model-dir', type=Path, default=None,
+                    help='Trusted folder with original sidedness joblib and OOF TSV. Defaults to Test1218/Figure6_A_G, then Test1218.')
+    ap.add_argument('--clinical',type=Path,default=BASE/'Input'/'Supplementary Table CRC.xlsx')
+    ap.add_argument('--check-only',action='store_true')
+    ap.add_argument('--split-seed',type=int,default=1452946473,
+                    help='Internal Train/Validation partition seed used to generate the supplied manifest')
+    args=ap.parse_args()
+    out=args.output; out.mkdir(parents=True,exist_ok=True)
+    meta=manifest(args.manifest)
+    audit=out/(PREFIX+'_QC'); audit.mkdir(exist_ok=True)
+    x=load_all(args.input,meta,audit)
+    clinical=load_clinical(args.clinical,meta)
+    print('Clinical QC passed:', clinical['Clinical_Group'].value_counts().to_dict(),
+          'CRC stages:', clinical.loc[clinical.Clinical_Group=='CRC','Stage_clean'].value_counts().to_dict(),
+          'CRC sidedness:', clinical.loc[clinical.Clinical_Group=='CRC','Side'].value_counts().to_dict(), flush=True)
+    fonts()
+    specs=candidates()
+    assert len(specs)==28 and len({s[0] for s in specs})==28
+    print('QC passed:',{k:v.shape for k,v in x.items()},'Candidates:',len(specs),
+          'SPLIT_SEED:',args.split_seed,'SEED:',SEED,'OUTER_SEED:',OUTER_SEED,flush=True)
+    # Scheme B from Right and Left.py. Verify both files BEFORE expensive CRC tuning.
+    rectal = clinical['Clinical_Group'].eq('CRC') & clinical['Site_clean'].eq('rectum')
+    if rectal.sum() != 101 or not clinical.loc[rectal, 'Side'].eq('Left').all():
+        raise ValueError('Scheme B requires all 101 rectal CRC cases assigned to Left')
+    original = BASE/'result'/'Test1218'
+    dirs = [args.model_dir] if args.model_dir is not None else [original/'Figure6_A_G', original]
+    files = ['Figure6_sidedness_model.joblib', 'Figure6E_G_Sidedness_all_predictions.tsv']
+    model_dir = next((d for d in dirs if all((d/f).is_file() for f in files)), None)
+    if model_dir is None:
+        raise FileNotFoundError(f'Need both {files} in one trusted directory. Checked {dirs}. Set --model-dir.')
+    fig6_out = out/'Figure6_A_G'
+    if (fig6_out/files[1]).resolve() == (model_dir/files[1]).resolve():
+        raise ValueError('Choose a different --output to avoid overwriting original OOF predictions')
+    side_scores = load_side_scores(x, clinical, meta, model_dir)
+    if args.check_only:
+        print('QC complete. No training or plotting performed.', flush=True)
+        return
+    y=meta.Label.to_numpy(dtype=int)
+    ids={k:np.flatnonzero(meta.Split.eq(k).to_numpy()) for k in SPLITS}
+    tr,va,te=[ids[k] for k in SPLITS]
+    templates=tune_templates(x,y,tr,audit)
+    outer=StratifiedKFold(n_splits=5,shuffle=True,random_state=OUTER_SEED)
+    train={s[0]:np.full(len(tr),np.nan) for s in specs}
+    fold_id=np.zeros(len(tr),dtype=int)
+    outer_base=np.full((len(tr),len(FILES)),np.nan)
+    for fold,(a,b) in enumerate(outer.split(tr,y[tr]),1):
+        print(f'Outer fold {fold}/5: fitting six base models',flush=True)
+        z,(zt,),_=base_scores(templates,x,y,tr[a],[tr[b]])
+        for name,subset,strategy,mods,cols in specs:
+            m=fit_meta(strategy,z[:,cols],y[tr[a]])
+            train[name][b]=predict_meta(m,zt[:,cols])
+        outer_base[b]=zt; fold_id[b]=fold
+        print(f'Outer fold {fold}/5 complete: 28 candidates',flush=True)
+    if not fold_id.all() or not np.isfinite(outer_base).all() or any(not np.isfinite(p).all() for p in train.values()):
+        raise ValueError('Incomplete outer OOF')
+    aucs={name:roc_auc_score(y[tr],p) for name,p in train.items()}
+    # Rank using only training data; deterministic tie break follows ovarian code.
+    ranked=sorted(specs,key=lambda s:(-aucs[s[0]],len(s[3]),s[0]))
+    winner=ranked[0][0]
+    ranks={s[0]:i for i,s in enumerate(ranked,1)}
+    print(f'Locked winner (training only): {winner}, AUC={aucs[winner]:.6f}',flush=True)
+    (out/(PREFIX+'_selection.json')).write_text(json.dumps({
+        'winner':winner,'criterion':'max pooled training outer OOF AUC; ties fewer modalities then name',
+        'training_auc':aucs[winner],'locked_before_validation_test_scoring':True},indent=2))
+    print('Full training refit of six base models',flush=True)
+    z,(zv,ze),fitted=base_scores(templates,x,y,tr,[va,te])
+    weights={k:bootstrap_weights(y[idx]) for k,idx in ids.items()}
+    pred=[]; summaries=[]; coords=[]; models={}
+    for name,subset,strategy,mods,cols in ranked:
+        m=fit_meta(strategy,z[:,cols],y[tr]); models[name]=m
+        probs={'Train':train[name],'Validation':predict_meta(m,zv[:,cols]),'Test':predict_meta(m,ze[:,cols])}
+        for k,idx in ids.items():
+            yy=y[idx]; p=probs[k]; auc=roc_auc_score(yy,p); lo,hi=fast_ci(p,weights[k])
+            row=dict(Candidate=name,Subset=subset,Strategy=strategy,Modalities=';'.join(mods),
+                     N_modalities=len(mods),Train_rank=ranks[name],Selected=name==winner,
+                     Split=k,N=len(idx),AUC=auc,CI_low=lo,CI_high=hi)
+            summaries.append(row)
+            pred.append(meta.iloc[idx].reset_index().assign(Candidate=name,Subset=subset,Strategy=strategy,
+                       Modality='Stacked',Model=strategy,Probability=p,AUC=auc,CI_low=lo,CI_high=hi))
+            if name==winner:
+                f,t,th=roc_curve(yy,p,drop_intermediate=False)
+                coords.append(pd.DataFrame(dict(Split=k,FPR=f,TPR=t,Threshold=th)))
+        print(f'Candidate {ranks[name]}/28 finished: {name}',flush=True)
+    summary=pd.DataFrame(summaries)
+    predictions=pd.concat(pred,ignore_index=True)
+    summary.to_csv(out/(PREFIX+'_AUC_summary.tsv'),sep='\t',index=False)
+    predictions.to_csv(out/(PREFIX+'_all_predictions.tsv'),sep='\t',index=False)
+    leaderboard=summary.pivot(index='Candidate',columns='Split',values='AUC').reset_index()
+    info=summary[summary.Split=='Train'][['Candidate','Subset','Strategy','Modalities','N_modalities','Train_rank','Selected']]
+    leaderboard=info.merge(leaderboard,on='Candidate').sort_values('Train_rank')
+    leaderboard.to_csv(out/(PREFIX+'_leaderboard_train_only.tsv'),sep='\t',index=False)
+    p=predictions[predictions.Candidate==winner].copy()
+    p.to_csv(out/(PREFIX+'_predictions.tsv'),sep='\t',index=False)
+    pd.concat(coords).to_csv(out/(PREFIX+'_coordinates.tsv'),sep='\t',index=False)
+    for k in SPLITS:
+        row=summary[(summary.Candidate==winner)&(summary.Split==k)].iloc[0]
+        print(f'{k}: AUC={row.AUC:.3f}, 95% CI {row.CI_low:.3f}-{row.CI_high:.3f}',flush=True)
+    scores=[pd.concat([meta.iloc[ids[k]].reset_index(),pd.DataFrame(v,columns=list(FILES))],axis=1)
+            for k,v in zip(SPLITS,[z,zv,ze])]
+    pd.concat(scores).to_csv(out/(PREFIX+'_meta_input.tsv'),sep='\t',index=False)
+    pd.concat([meta.iloc[tr].reset_index().assign(Outer_fold=fold_id),
+               pd.DataFrame(outer_base,columns=list(FILES))],axis=1).to_csv(out/(PREFIX+'_outer_OOF_base_scores.tsv'),sep='\t',index=False)
+    _,subset,strategy,mods,cols=ranked[0]
+    m=models[winner]
+    joblib.dump(dict(base_models={k:fitted[k] for k in mods},meta_model=m,meta_strategy=strategy,
+                 modalities=mods,feature_names={k:list(x[k].columns) for k in mods}),
+                 out/(PREFIX+'_final_model.joblib'))
+    if m is None:
+        effects=pd.DataFrame({'Modality':mods,'Equal_weight':1/len(mods)})
+    elif hasattr(m,'coef_'):
+        effects=pd.DataFrame({'Modality':mods,'Coefficient':m.coef_[0]})
+    else:
+        effects=pd.DataFrame({'Modality':mods,'Feature_importance':m.feature_importances_})
+    effects.to_csv(out/(PREFIX+'_meta_effects.tsv'),sep='\t',index=False)
+    (out/(PREFIX+'_method.json')).write_text(json.dumps(dict(
+        split_seed=args.split_seed,seed=SEED,outer_seed=OUTER_SEED,outer_folds=5,inner_folds=5,bootstrap=2000,
+        candidates=28,winner=winner,modalities=mods,strategy=strategy,optuna_trials=TRIALS,
+        caveat='Base settings selected in this run on full training cohort; winner selected by maximum outer OOF AUC across 28 candidates, so selected training AUC and CI are not unbiased selection-adjusted estimates. Validation and external data were not used for this run selection, but were viewed in earlier work. Six single-modality curves use newly generated five-fold Step1 OOF, not the same outer splits. Bootstrap conditions on predicted scores.'),indent=2))
+    base_rows=[]
+    for j,name in enumerate(FILES):
+        est=fitted[name]
+        safe=name.replace(' ','_')
+        selector=est.named_steps['selector']
+        pd.DataFrame({'Feature':x[name].columns[selector.selected_features_idx_]}).to_csv(audit/f'{safe}_selected_features.tsv',sep='\t',index=False)
+        for k,idx,values in zip(SPLITS,[tr,va,te],[z,zv,ze]):
+            prob=values[:,j]; auc=roc_auc_score(y[idx],prob); lo,hi=fast_ci(prob,weights[k])
+            base_rows.append(meta.iloc[idx].reset_index().assign(Modality=name,Probability=prob,AUC=auc,CI_low=lo,CI_high=hi))
+    base_predictions=pd.concat(base_rows,ignore_index=True)
+    base_predictions.to_csv(audit/'base_predictions.tsv',sep='\t',index=False)
+    curves=[(n,c,base_predictions[(base_predictions.Modality==n)&(base_predictions.Split=='Train')]) for n,c in zip(FILES,COLORS)]
+    curves.append(('Stacked','#202020',p[p.Split=='Train']))
+    panel(out,'01_Six_features_Stacked_Optimize_ROC','ROC Curves (Training)',curves,True)
+    panel(out,'02_Stacking_Optimize_ROC_Curves','Stacking ROC Curves',[(k,COHORT_COLORS[k],p[p.Split==k]) for k in SPLITS])
+
+    # Figure 6A-D: stage-specific CRC vs healthy using the selected six-feature CRC model.
+    fig6_out.mkdir(parents=True,exist_ok=True)
+    fig6_summary=figure6_stage_roc(fig6_out,p,clinical)
+    # Figure 6E-G: reuse original Train OOF and saved model predictions for Validation/Test.
+    fig6_summary.extend(figure6_sidedness_roc(fig6_out,clinical,side_scores))
+    pd.DataFrame(fig6_summary).to_csv(fig6_out/'Figure6_A_G_AUC_summary.tsv',sep='\t',index=False)
+    print('Figure 6A-G complete: seven ROC figures (PDF + 600-dpi PNG)',flush=True)
+    print('COMPLETE',flush=True)
+
+if __name__=='__main__':
+    main()
